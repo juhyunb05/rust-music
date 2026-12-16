@@ -1,0 +1,999 @@
+use crate::i18n::{tr, Lang};
+use crate::subtitles::{decode_text_bytes, find_sidecar_subtitle, SIDECAR_EXTENSIONS};
+use lofty::config::{ParseOptions, ParsingMode, WriteOptions};
+use lofty::file::{AudioFile, TaggedFileExt};
+use lofty::probe::Probe;
+use lofty::tag::{Accessor, ItemKey, ItemValue, Tag};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+use std::time::UNIX_EPOCH;
+use walkdir::WalkDir;
+
+pub const SUPPORTED_EXTENSIONS: &[&str] = &[
+    "mp3", "flac", "wav", "ogg", "oga", "opus", "m4a", "aac", "aiff", "aif", "mp4",
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Track {
+    pub path: PathBuf,
+    pub format: String,
+    pub file_size_bytes: u64,
+    #[serde(default)]
+    pub modified_secs: u64,
+
+    // Standard metadata
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub album_artist: String,
+    pub genre: String,
+    pub year: Option<u32>,
+    pub track_number: Option<u32>,
+    pub disc_number: Option<u32>,
+    pub composer: String,
+    pub comment: String,
+    pub embedded_lyrics: Option<String>,
+    pub has_sidecar_subtitle: bool,
+
+    // Audio technical properties
+    pub duration_secs: f64,
+    pub bitrate_kbps: Option<u32>,
+    pub sample_rate_hz: Option<u32>,
+    pub bit_depth: Option<u8>,
+    pub channels: Option<u8>,
+
+    /// Every single metadata tag found in the file (key, value)
+    pub all_tags: Vec<(String, String)>,
+
+    /// Lowercased lyrics (embedded + sidecar if present) for fast search
+    pub searchable_lyrics: String,
+    /// Precomputed lowercased concatenation of ALL metadata for instant full-text search.
+    /// Not cached to disk: pure duplication of the other fields, rebuilt after load.
+    #[serde(skip)]
+    pub search_blob: String,
+}
+
+impl Track {
+    pub fn has_subtitles(&self) -> bool {
+        self.has_sidecar_subtitle
+            || self
+                .embedded_lyrics
+                .as_ref()
+                .is_some_and(|s| !s.trim().is_empty())
+    }
+
+    /// Timestamped (synced) lyrics present? Looks for LRC `[mm:ss]` / `[offset:]` or SRT `-->`.
+    pub fn has_synced_lyrics(&self) -> bool {
+        let t = &self.searchable_lyrics;
+        if t.contains("-->") || t.contains("[offset:") {
+            return true;
+        }
+        let b = t.as_bytes();
+        if b.len() < 6 {
+            return false;
+        }
+        for i in 0..=(b.len() - 6) {
+            if b[i] == b'['
+                && b[i + 1].is_ascii_digit()
+                && b[i + 2].is_ascii_digit()
+                && b[i + 3] == b':'
+                && b[i + 4].is_ascii_digit()
+                && b[i + 5].is_ascii_digit()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn display_duration(&self) -> String {
+        format_duration(self.duration_secs)
+    }
+
+    /// Canonical file stem from tags: "{album_artist} - {artist} - {album}_{nn} - {title}".
+    /// Returns None when nothing usable remains after sanitizing.
+    pub fn canonical_file_stem(&self) -> Option<String> {
+        let no = self
+            .track_number
+            .map(|n| format!("{:02}", n.min(999)))
+            .unwrap_or_else(|| "00".to_string());
+        let raw = [
+            self.album_artist.trim(),
+            self.artist.trim(),
+            self.album.trim(),
+            self.title.trim(),
+        ];
+        let parts: Vec<String> = raw.iter().map(|s| sanitize_filename_part(s)).collect();
+        if parts.iter().all(|s| s.is_empty()) {
+            return None;
+        }
+        Some(format!(
+            "{} - {} - {}_{} - {}",
+            parts[0], parts[1], parts[2], no, parts[3]
+        ))
+    }
+
+    pub fn from_path(path: &Path) -> Self {
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let file_stem = path
+            .file_stem()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| file_name.clone());
+        let format = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_uppercase())
+            .unwrap_or_else(|| "AUDIO".to_string());
+
+        let (file_size_bytes, modified_secs) = file_stat(path);
+
+        let mut title = file_stem;
+        let mut artist = String::new();
+        let mut album = String::new();
+        let mut album_artist = String::new();
+        let mut genre = String::new();
+        let mut year = None;
+        let mut track_number = None;
+        let mut disc_number = None;
+        let mut composer = String::new();
+        let mut comment = String::new();
+        let mut embedded_lyrics: Option<String> = None;
+
+        let mut duration_secs = 0.0;
+        let mut bitrate_kbps = None;
+        let mut sample_rate_hz = None;
+        let mut bit_depth = None;
+        let mut channels = None;
+        let mut all_tags: Vec<(String, String)> = Vec::new();
+
+        // Skip cover art decoding & use Relaxed mode so slightly non-standard ID3/MP3 tags still parse
+        let parse_opts = ParseOptions::new()
+            .read_cover_art(false)
+            .parsing_mode(ParsingMode::Relaxed);
+        if let Ok(probe) = Probe::open(path) {
+            if let Ok(tagged_file) = probe.options(parse_opts).read() {
+                let props = tagged_file.properties();
+                duration_secs = props.duration().as_secs_f64();
+                bitrate_kbps = props.audio_bitrate().or_else(|| props.overall_bitrate());
+                sample_rate_hz = props.sample_rate();
+                bit_depth = props.bit_depth();
+                channels = props.channels();
+
+                if let Some(primary) = tagged_file.primary_tag().or_else(|| tagged_file.first_tag())
+                {
+                    if let Some(t) = primary.title() {
+                        let s = t.trim();
+                        if !s.is_empty() {
+                            title = s.to_string();
+                        }
+                    }
+                    if let Some(a) = primary.artist() {
+                        artist = a.trim().to_string();
+                    }
+                    if let Some(al) = primary.album() {
+                        album = al.trim().to_string();
+                    }
+                    if let Some(g) = primary.genre() {
+                        genre = g.trim().to_string();
+                    }
+                    year = primary.year();
+                    track_number = primary.track();
+                    disc_number = primary.disk();
+                    if let Some(c) = primary.comment() {
+                        comment = c.trim().to_string();
+                    }
+                }
+
+                // Collect EVERY tag item across ALL tags in the file
+                let mut seen_pairs: HashSet<(String, String)> = HashSet::new();
+                for tag in tagged_file.tags() {
+                    let tag_type_label = format!("{:?}", tag.tag_type());
+                    for item in tag.items() {
+                        let key_str = format_item_key(item.key());
+                        let val_str = match item.value() {
+                            ItemValue::Text(s) => s.trim().to_string(),
+                            ItemValue::Locator(s) => s.trim().to_string(),
+                            ItemValue::Binary(b) => format!("<Binary {} bytes>", b.len()),
+                        };
+                        if val_str.is_empty() {
+                            continue;
+                        }
+
+                        match item.key() {
+                            ItemKey::AlbumArtist if album_artist.is_empty() => {
+                                album_artist = val_str.clone();
+                            }
+                            ItemKey::Composer if composer.is_empty() => {
+                                composer = val_str.clone();
+                            }
+                            ItemKey::Lyrics => {
+                                if embedded_lyrics
+                                    .as_ref()
+                                    .is_none_or(|l| l.len() < val_str.len())
+                                {
+                                    embedded_lyrics = Some(val_str.clone());
+                                }
+                            }
+                            ItemKey::Unknown(raw_k) => {
+                                let kl = raw_k.to_ascii_lowercase();
+                                if kl.contains("lyric") || kl == "uslt" || kl == "sylt" {
+                                    if embedded_lyrics
+                                        .as_ref()
+                                        .is_none_or(|l| l.len() < val_str.len())
+                                    {
+                                        embedded_lyrics = Some(val_str.clone());
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+
+                        let display_key = if tagged_file.tags().len() > 1 {
+                            format!("{} [{}]", key_str, tag_type_label)
+                        } else {
+                            key_str
+                        };
+
+                        if seen_pairs.insert((display_key.clone(), val_str.clone())) {
+                            all_tags.push((display_key, val_str));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Check sidecar subtitle file and also index its text for full metadata/lyrics search
+        let sidecar_path = find_sidecar_subtitle(path);
+        let has_sidecar_subtitle = sidecar_path.is_some();
+        let mut lyrics_parts: Vec<String> = Vec::new();
+        if let Some(ref emb) = embedded_lyrics {
+            lyrics_parts.push(emb.clone());
+        }
+        if let Some(ref sp) = sidecar_path {
+            if let Ok(bytes) = std::fs::read(sp) {
+                if bytes.len() <= 512 * 1024 {
+                    lyrics_parts.push(decode_text_bytes(&bytes));
+                }
+            }
+        }
+        let searchable_lyrics = lyrics_parts.join("\n").to_lowercase();
+
+        // Build comprehensive lowercased search blob covering EVERY metadata attribute
+        let mut track = Track {
+            path: path.to_path_buf(),
+            format,
+            file_size_bytes,
+            modified_secs,
+            title,
+            artist,
+            album,
+            album_artist,
+            genre,
+            year,
+            track_number,
+            disc_number,
+            composer,
+            comment,
+            embedded_lyrics,
+            has_sidecar_subtitle,
+            duration_secs,
+            bitrate_kbps,
+            sample_rate_hz,
+            bit_depth,
+            channels,
+            all_tags,
+            searchable_lyrics,
+            search_blob: String::new(),
+        };
+        track.rebuild_search_blob();
+        track
+    }
+
+    /// (Re)build the lowercased full-text search blob from all other fields.
+    pub fn rebuild_search_blob(&mut self) {
+        let mut blob_parts: Vec<String> = Vec::with_capacity(self.all_tags.len() + 16);
+        blob_parts.push(self.title.clone());
+        blob_parts.push(self.artist.clone());
+        blob_parts.push(self.album.clone());
+        blob_parts.push(self.album_artist.clone());
+        blob_parts.push(self.genre.clone());
+        if let Some(y) = self.year {
+            blob_parts.push(y.to_string());
+        }
+        if let Some(tn) = self.track_number {
+            blob_parts.push(tn.to_string());
+        }
+        if let Some(dn) = self.disc_number {
+            blob_parts.push(dn.to_string());
+        }
+        blob_parts.push(self.composer.clone());
+        blob_parts.push(self.comment.clone());
+        blob_parts.push(self.format.clone());
+        if let Some(name) = self.path.file_name() {
+            blob_parts.push(name.to_string_lossy().into_owned());
+        }
+        blob_parts.push(self.path.to_string_lossy().into_owned());
+        if let Some(br) = self.bitrate_kbps {
+            blob_parts.push(format!("{}kbps", br));
+        }
+        if let Some(sr) = self.sample_rate_hz {
+            blob_parts.push(format!("{}hz", sr));
+        }
+        for (k, v) in &self.all_tags {
+            blob_parts.push(k.clone());
+            blob_parts.push(v.clone());
+        }
+        if !self.searchable_lyrics.is_empty() {
+            blob_parts.push(self.searchable_lyrics.clone());
+        }
+        self.search_blob = blob_parts.join(" ").to_lowercase();
+    }
+
+    /// Match a search query against ALL metadata fields.
+    pub fn matches_query(&self, query: &str) -> bool {
+        let tokens = tokenize_query(query);
+        if tokens.is_empty() {
+            return true;
+        }
+
+        for token in tokens {
+            let token_lower = token.to_lowercase();
+            if let Some((field, val)) = token_lower.split_once(':') {
+                if val.is_empty() {
+                    continue;
+                }
+                let matched = match field {
+                    "title" | "제목" => self.title.to_lowercase().contains(val),
+                    "artist" | "아티스트" | "가수" => {
+                        self.artist.to_lowercase().contains(val)
+                            || self.album_artist.to_lowercase().contains(val)
+                    }
+                    "album" | "앨범" => self.album.to_lowercase().contains(val),
+                    "albumartist" => self.album_artist.to_lowercase().contains(val),
+                    "genre" | "장르" => self.genre.to_lowercase().contains(val),
+                    "year" | "연도" => self
+                        .year
+                        .map(|y| y.to_string().contains(val))
+                        .unwrap_or(false),
+                    "composer" | "작곡" => self.composer.to_lowercase().contains(val),
+                    "comment" | "코멘트" => self.comment.to_lowercase().contains(val),
+                    "lyrics" | "lyric" | "sub" | "자막" | "가사" => {
+                        self.searchable_lyrics.contains(val)
+                    }
+                    "format" | "ext" | "형식" => self.format.to_lowercase().contains(val),
+                    "path" | "경로" | "file" => {
+                        self.path.to_string_lossy().to_lowercase().contains(val)
+                    }
+                    "bitrate" => self
+                        .bitrate_kbps
+                        .map(|b| format!("{}kbps", b).contains(val))
+                        .unwrap_or(false),
+                    "tag" | "meta" => self.all_tags.iter().any(|(k, v)| {
+                        k.to_lowercase().contains(val) || v.to_lowercase().contains(val)
+                    }),
+                    other => {
+                        let specific_tag = self.all_tags.iter().any(|(k, v)| {
+                            k.to_lowercase().contains(other) && v.to_lowercase().contains(val)
+                        });
+                        specific_tag || self.search_blob.contains(&token_lower)
+                    }
+                };
+                if !matched {
+                    return false;
+                }
+            } else if !self.search_blob.contains(&token_lower) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn file_stat(path: &Path) -> (u64, u64) {
+    if let Ok(meta) = std::fs::metadata(path) {
+        let size = meta.len();
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        (size, mtime)
+    } else {
+        (0, 0)
+    }
+}
+
+fn tokenize_query(query: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+
+    for c in query.chars() {
+        match c {
+            '"' => {
+                in_quotes = !in_quotes;
+            }
+            ch if ch.is_whitespace() && !in_quotes => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            ch => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn format_item_key(key: &ItemKey) -> String {
+    match key {
+        ItemKey::Unknown(raw) => raw.clone(),
+        other => format!("{:?}", other),
+    }
+}
+
+pub fn is_supported_audio_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|ext| {
+            let lower = ext.to_ascii_lowercase();
+            SUPPORTED_EXTENSIONS.contains(&lower.as_str())
+        })
+        .unwrap_or(false)
+}
+
+pub fn format_duration(secs: f64) -> String {
+    if !secs.is_finite() || secs < 0.0 {
+        return "00:00".to_string();
+    }
+    let total = secs.round() as u64;
+    let hours = total / 3600;
+    let mins = (total % 3600) / 60;
+    let s = total % 60;
+    if hours > 0 {
+        format!("{:02}:{:02}:{:02}", hours, mins, s)
+    } else {
+        format!("{:02}:{:02}", mins, s)
+    }
+}
+
+pub fn library_cache_path() -> PathBuf {
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let dir = PathBuf::from(appdata).join("NTMusicPlayer");
+        let _ = std::fs::create_dir_all(&dir);
+        return dir.join("library_cache.json");
+    }
+    PathBuf::from("nt_music_player_cache.json")
+}
+
+/// Stream-parse the library cache, sending each batch of tracks as soon as it is
+/// parsed, so a 60MB+ library appears in the UI within milliseconds.
+pub fn load_library_cache_streaming(tx: Sender<Vec<Track>>) {
+    let Ok(data) = std::fs::read(library_cache_path()) else {
+        crate::slog("cache read FAILED");
+        return;
+    };
+    crate::slog(&format!("cache file read done ({} MB)", data.len() / 1_000_000));
+    struct Batcher(Sender<Vec<Track>>);
+    impl<'de> serde::de::Visitor<'de> for Batcher {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("an array of tracks")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+            let mut batch = Vec::with_capacity(seq.size_hint().unwrap_or(1024));
+            while let Some(mut t) = seq.next_element::<Track>()? {
+                // search_blob is not cached; rebuild it from the parsed fields.
+                t.rebuild_search_blob();
+                batch.push(t);
+                if batch.len() >= 512 {
+                    if self.0.send(std::mem::take(&mut batch)).is_err() {
+                        return Ok(());
+                    }
+                    batch = Vec::with_capacity(512);
+                }
+            }
+            if !batch.is_empty() {
+                let _ = self.0.send(batch);
+            }
+            crate::slog("cache parse done");
+            Ok(())
+        }
+    }
+    let _ = serde::de::Deserializer::deserialize_seq(
+        &mut serde_json::Deserializer::from_slice(&data),
+        Batcher(tx),
+    );
+}
+
+pub fn save_library_cache_async(tracks: Vec<Track>) {
+    std::thread::spawn(move || {
+        let path = library_cache_path();
+        if let Ok(json) = serde_json::to_string(&tracks) {
+            let _ = std::fs::write(path, json);
+        }
+    });
+}
+
+pub enum ScanMessage {
+    Started { total: usize },
+    Batch {
+        tracks: Vec<Track>,
+        scanned: usize,
+        total: usize,
+    },
+    Finished { total: usize },
+}
+
+/// Parallel streaming directory scanner:
+/// - Reuses unchanged cached tracks instantly
+/// - Uses multiple worker threads with `parse_cover_art(false)`
+/// - Streams batches of tracks to the UI immediately so songs appear right away!
+pub fn scan_directories_async(
+    dirs: Vec<PathBuf>,
+    existing_tracks: Vec<Track>,
+    tx: Sender<ScanMessage>,
+) {
+    std::thread::spawn(move || {
+        let mut cache_map: HashMap<PathBuf, Track> = HashMap::with_capacity(existing_tracks.len());
+        for t in existing_tracks {
+            cache_map.insert(t.path.clone(), t);
+        }
+
+        let mut audio_paths: Vec<PathBuf> = Vec::new();
+        let mut seen: HashSet<PathBuf> = HashSet::new();
+
+        for dir in dirs {
+            if !dir.exists() {
+                continue;
+            }
+            for entry in WalkDir::new(&dir).follow_links(true).into_iter().flatten() {
+                let p = entry.path();
+                if p.is_file() && is_supported_audio_file(p) {
+                    let pb = p.to_path_buf();
+                    if seen.insert(pb.clone()) {
+                        audio_paths.push(pb);
+                    }
+                }
+            }
+        }
+
+        let total = audio_paths.len();
+        let _ = tx.send(ScanMessage::Started { total });
+        if total == 0 {
+            let _ = tx.send(ScanMessage::Finished { total: 0 });
+            return;
+        }
+
+        // Split into cached (unchanged) vs paths needing fresh metadata parse
+        let mut cached_hits: Vec<Track> = Vec::new();
+        let mut to_parse: Vec<PathBuf> = Vec::new();
+        for p in audio_paths {
+            if let Some(cached) = cache_map.get(&p) {
+                let (sz, mt) = file_stat(&p);
+                if sz == cached.file_size_bytes
+                    && mt == cached.modified_secs
+                    && mt != 0
+                    && cached.duration_secs > 0.0
+                {
+                    cached_hits.push(cached.clone());
+                    continue;
+                }
+            }
+            to_parse.push(p);
+        }
+
+        let scanned = Arc::new(AtomicUsize::new(0));
+        if !cached_hits.is_empty() {
+            let n = cached_hits.len();
+            scanned.fetch_add(n, Ordering::Relaxed);
+            let _ = tx.send(ScanMessage::Batch {
+                tracks: cached_hits,
+                scanned: n,
+                total,
+            });
+        }
+
+        if !to_parse.is_empty() {
+            let num_workers = std::thread::available_parallelism()
+                .map(|n| n.get().clamp(2, 8))
+                .unwrap_or(4);
+            let queue = Arc::new(Mutex::new(to_parse.into_iter()));
+
+            std::thread::scope(|s| {
+                for _ in 0..num_workers {
+                    let q = Arc::clone(&queue);
+                    let sc = Arc::clone(&scanned);
+                    let tx_w = tx.clone();
+                    s.spawn(move || {
+                        let mut local_batch: Vec<Track> = Vec::with_capacity(32);
+                        loop {
+                            let next_path = {
+                                let mut guard = q.lock().unwrap();
+                                guard.next()
+                            };
+                            let Some(path) = next_path else {
+                                break;
+                            };
+                            let track = Track::from_path(&path);
+                            local_batch.push(track);
+                            let done = sc.fetch_add(1, Ordering::Relaxed) + 1;
+
+                            if local_batch.len() >= 25 {
+                                let batch = std::mem::take(&mut local_batch);
+                                if tx_w
+                                    .send(ScanMessage::Batch {
+                                        tracks: batch,
+                                        scanned: done,
+                                        total,
+                                    })
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                        if !local_batch.is_empty() {
+                            let done = sc.load(Ordering::Relaxed);
+                            let _ = tx_w.send(ScanMessage::Batch {
+                                tracks: local_batch,
+                                scanned: done,
+                                total,
+                            });
+                        }
+                    });
+                }
+            });
+        }
+
+        let _ = tx.send(ScanMessage::Finished { total });
+    });
+}
+
+/// Load embedded album cover art (or sidecar cover image in the same folder) as RGBA bytes.
+pub fn load_album_art_rgba(path: &Path, target_size: u32) -> Option<(usize, usize, Vec<u8>)> {
+    let mut raw_bytes: Option<Vec<u8>> = None;
+
+    // 1. Try embedded cover art from audio file tags
+    let parse_opts = ParseOptions::new()
+        .read_cover_art(true)
+        .parsing_mode(ParsingMode::Relaxed);
+    if let Ok(probe) = Probe::open(path) {
+        if let Ok(tagged) = probe.options(parse_opts).read() {
+            if let Some(pic) = tagged
+                .primary_tag()
+                .and_then(|t| t.pictures().first())
+                .or_else(|| tagged.tags().iter().find_map(|t| t.pictures().first()))
+            {
+                raw_bytes = Some(pic.data().to_vec());
+            }
+        }
+    }
+
+    // 2. Fallback: look for cover image file in the same directory
+    if raw_bytes.is_none() {
+        if let Some(dir) = path.parent() {
+            let names = [
+                "cover.jpg",
+                "cover.jpeg",
+                "cover.png",
+                "cover.webp",
+                "folder.jpg",
+                "folder.png",
+                "album.jpg",
+                "album.png",
+                "front.jpg",
+                "front.png",
+            ];
+            for name in names {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    if let Ok(bytes) = std::fs::read(&candidate) {
+                        raw_bytes = Some(bytes);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let bytes = raw_bytes?;
+    let img = image::load_from_memory(&bytes).ok()?;
+    let size = target_size.max(64);
+    let thumb = img.resize_to_fill(size, size, image::imageops::FilterType::Triangle);
+    let rgba = thumb.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    Some((w as usize, h as usize, rgba.into_raw()))
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EditableMetadata {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub album_artist: String,
+    pub genre: String,
+    pub year: String,
+    pub track_number: String,
+    pub composer: String,
+    pub comment: String,
+}
+
+impl EditableMetadata {
+    pub fn from_track(t: &Track) -> Self {
+        Self {
+            title: t.title.clone(),
+            artist: t.artist.clone(),
+            album: t.album.clone(),
+            album_artist: t.album_artist.clone(),
+            genre: t.genre.clone(),
+            year: t.year.map(|y| y.to_string()).unwrap_or_default(),
+            track_number: t.track_number.map(|n| n.to_string()).unwrap_or_default(),
+            composer: t.composer.clone(),
+            comment: t.comment.clone(),
+        }
+    }
+}
+
+/// Write updated metadata tags back to the audio file while preserving embedded cover art.
+fn sanitize_filename_part(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            c if (c as u32) < 32 => '_',
+            c => c,
+        })
+        .collect::<String>()
+        .trim()
+        .trim_end_matches(['.', ' '])
+        .to_string()
+}
+
+/// Rename the audio file (and any sidecar lyrics) to the canonical tag-based name.
+/// Returns the final audio path — unchanged when the file already has that name.
+pub fn rename_track_files(old_audio: &Path, track: &Track, lang: Lang) -> Result<PathBuf, String> {
+    let fail = |msg: String| tr(lang, "err_rename").replace("{msg}", &msg);
+    let ext = old_audio
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_string();
+    let Some(stem) = track.canonical_file_stem() else {
+        return Ok(old_audio.to_path_buf());
+    };
+    let parent = old_audio.parent();
+    let mut dest = match parent {
+        Some(dir) if !ext.is_empty() => dir.join(format!("{stem}.{ext}")),
+        Some(dir) => dir.join(&stem),
+        None if !ext.is_empty() => PathBuf::from(format!("{stem}.{ext}")),
+        None => PathBuf::from(&stem),
+    };
+    if dest == old_audio {
+        return Ok(dest);
+    }
+    if dest.exists() {
+        let mut n = 1u32;
+        loop {
+            let cand = match parent {
+                Some(dir) if !ext.is_empty() => dir.join(format!("{stem} ({n}).{ext}")),
+                Some(dir) => dir.join(format!("{stem} ({n})")),
+                None if !ext.is_empty() => PathBuf::from(format!("{stem} ({n}).{ext}")),
+                None => PathBuf::from(format!("{stem} ({n})")),
+            };
+            if !cand.exists() {
+                dest = cand;
+                break;
+            }
+            n += 1;
+            if n > 99 {
+                return Err(fail(dest.to_string_lossy().into_owned()));
+            }
+        }
+    }
+    std::fs::rename(old_audio, &dest).map_err(|e| fail(e.to_string()))?;
+    for sub_ext in SIDECAR_EXTENSIONS {
+        let old_side = old_audio.with_extension(sub_ext);
+        if old_side.exists() {
+            let _ = std::fs::rename(&old_side, dest.with_extension(sub_ext));
+        }
+    }
+    Ok(dest)
+}
+
+pub fn save_track_metadata(
+    path: &Path,
+    meta: &EditableMetadata,
+    lang: Lang,
+) -> Result<Track, String> {
+    let year_val = if meta.year.trim().is_empty() {
+        None
+    } else {
+        Some(
+            meta.year
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| tr(lang, "err_year").to_string())?,
+        )
+    };
+    let track_val = if meta.track_number.trim().is_empty() {
+        None
+    } else {
+        Some(
+            meta.track_number
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| tr(lang, "err_trackno").to_string())?,
+        )
+    };
+
+    let parse_opts = ParseOptions::new()
+        .read_cover_art(true)
+        .parsing_mode(ParsingMode::Relaxed);
+    let mut tagged_file = Probe::open(path)
+        .map_err(|e| tr(lang, "err_open").replace("{msg}", &e.to_string()))?
+        .options(parse_opts)
+        .read()
+        .map_err(|e| tr(lang, "err_tag_read").replace("{msg}", &e.to_string()))?;
+
+    if tagged_file.primary_tag().is_none() {
+        let tt = tagged_file.primary_tag_type();
+        tagged_file.insert_tag(Tag::new(tt));
+    }
+
+    let tag = tagged_file
+        .primary_tag_mut()
+        .ok_or_else(|| tr(lang, "err_tag_unsupported").to_string())?;
+
+    let set_or_remove = |tag: &mut Tag, val: &str, setter: fn(&mut Tag, String), remover: fn(&mut Tag)| {
+        let trimmed = val.trim();
+        if trimmed.is_empty() {
+            remover(tag);
+        } else {
+            setter(tag, trimmed.to_string());
+        }
+    };
+
+    set_or_remove(tag, &meta.title, |t, v| t.set_title(v), |t| t.remove_title());
+    set_or_remove(tag, &meta.artist, |t, v| t.set_artist(v), |t| t.remove_artist());
+    set_or_remove(tag, &meta.album, |t, v| t.set_album(v), |t| t.remove_album());
+    set_or_remove(tag, &meta.genre, |t, v| t.set_genre(v), |t| t.remove_genre());
+    set_or_remove(tag, &meta.comment, |t, v| t.set_comment(v), |t| t.remove_comment());
+
+    if let Some(y) = year_val {
+        tag.set_year(y);
+    } else {
+        tag.remove_year();
+    }
+    if let Some(tn) = track_val {
+        tag.set_track(tn);
+    } else {
+        tag.remove_track();
+    }
+
+    let aa = meta.album_artist.trim();
+    if aa.is_empty() {
+        tag.remove_key(&ItemKey::AlbumArtist);
+    } else {
+        tag.insert_text(ItemKey::AlbumArtist, aa.to_string());
+    }
+
+    let comp = meta.composer.trim();
+    if comp.is_empty() {
+        tag.remove_key(&ItemKey::Composer);
+    } else {
+        tag.insert_text(ItemKey::Composer, comp.to_string());
+    }
+
+    tagged_file
+        .save_to_path(path, WriteOptions::default())
+        .map_err(|e| tr(lang, "err_meta_save").replace("{msg}", &e.to_string()))?;
+
+    Ok(Track::from_path(path))
+}
+
+/// Write lyrics (plain or LRC-formatted) directly into the audio file's embedded Lyrics tag
+/// while preserving existing embedded cover art.
+pub fn save_embedded_lyrics(path: &Path, lyrics_text: &str, lang: Lang) -> Result<Track, String> {
+    let parse_opts = ParseOptions::new()
+        .read_cover_art(true)
+        .parsing_mode(ParsingMode::Relaxed);
+    let mut tagged_file = Probe::open(path)
+        .map_err(|e| tr(lang, "err_open").replace("{msg}", &e.to_string()))?
+        .options(parse_opts)
+        .read()
+        .map_err(|e| tr(lang, "err_tag_read").replace("{msg}", &e.to_string()))?;
+
+    if tagged_file.primary_tag().is_none() {
+        let tt = tagged_file.primary_tag_type();
+        tagged_file.insert_tag(Tag::new(tt));
+    }
+
+    let tag = tagged_file
+        .primary_tag_mut()
+        .ok_or_else(|| tr(lang, "err_lyrics_unsupported").to_string())?;
+
+    tag.remove_key(&ItemKey::Lyrics);
+    if !lyrics_text.trim().is_empty() {
+        tag.insert_text(ItemKey::Lyrics, lyrics_text.to_string());
+    }
+
+    tagged_file
+        .save_to_path(path, WriteOptions::default())
+        .map_err(|e| tr(lang, "err_lyrics_meta_save").replace("{msg}", &e.to_string()))?;
+
+    Ok(Track::from_path(path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_track() -> Track {
+        let mut t = Track {
+            path: PathBuf::from("C:\\Music\\IU\\Lilac.flac"),
+            format: "FLAC".to_string(),
+            file_size_bytes: 30_000_000,
+            modified_secs: 1700000000,
+            title: "라일락 (LILAC)".to_string(),
+            artist: "아이유 (IU)".to_string(),
+            album: "IU 5th Album 'LILAC'".to_string(),
+            album_artist: "IU".to_string(),
+            genre: "K-Pop".to_string(),
+            year: Some(2021),
+            track_number: Some(1),
+            disc_number: Some(1),
+            composer: "임수호".to_string(),
+            comment: "Mastered 24bit".to_string(),
+            embedded_lyrics: Some("나리는 꽃가루에 눈이 따끔해".to_string()),
+            has_sidecar_subtitle: true,
+            duration_secs: 214.0,
+            bitrate_kbps: Some(1024),
+            sample_rate_hz: Some(44100),
+            bit_depth: Some(16),
+            channels: Some(2),
+            all_tags: vec![
+                ("Publisher".to_string(), "EDAM Entertainment".to_string()),
+                ("BPM".to_string(), "115".to_string()),
+            ],
+            searchable_lyrics: "나리는 꽃가루에 눈이 따끔해".to_string(),
+            search_blob: String::new(),
+        };
+        t.search_blob = format!(
+            "{} {} {} {} {} 2021 {} {} {} publisher edam entertainment bpm 115 {}",
+            t.title,
+            t.artist,
+            t.album,
+            t.genre,
+            t.composer,
+            t.comment,
+            t.format,
+            t.path.to_string_lossy(),
+            t.searchable_lyrics
+        )
+        .to_lowercase();
+        t
+    }
+
+    #[test]
+    fn test_all_metadata_search() {
+        let t = sample_track();
+        assert!(t.matches_query("라일락"));
+        assert!(t.matches_query("edam"));
+        assert!(t.matches_query("꽃가루"));
+        assert!(t.matches_query("artist:아이유 year:2021 format:flac"));
+        assert!(t.matches_query("lyrics:꽃가루"));
+        assert!(t.matches_query("tag:115"));
+        assert!(t.matches_query("bpm:115"));
+        assert!(!t.matches_query("artist:아이유 year:2020"));
+    }
+}
