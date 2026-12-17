@@ -36,7 +36,7 @@ impl Theme {
             bg_elevated: Color32::from_rgb(33, 33, 41),
             bg_lyrics: Color32::from_rgb(20, 20, 26),
             bg_input: Color32::from_rgb(30, 30, 38),
-            hover_fill: Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+            hover_fill: Color32::from_rgba_unmultiplied(255, 255, 255, 1),
             active_fill: Color32::from_rgba_unmultiplied(255, 255, 255, 28),
             row_selected: Color32::from_rgba_unmultiplied(250, 45, 72, 34),
             separator: Color32::from_rgba_unmultiplied(255, 255, 255, 16),
