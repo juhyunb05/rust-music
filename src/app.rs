@@ -2275,6 +2275,44 @@ impl MusicPlayerApp {
         }
     }
 
+    /// Top/bottom gradient fades over a vertical ScrollArea, like the lyrics panel.
+    fn paint_scroll_fades(&self, ui: &Ui, out: &egui::scroll_area::ScrollAreaOutput<()>, bg: Color32) {
+        let rect = out.inner_rect;
+        if rect.height() <= 70.0 {
+            return;
+        }
+        let max_scroll = (out.content_size.y - rect.height()).max(0.0);
+        let top = (out.state.offset.y / 20.0).clamp(0.0, 1.0);
+        let bot = ((max_scroll - out.state.offset.y) / 20.0).clamp(0.0, 1.0);
+        let h = 28.0_f32.min(rect.height() * 0.25);
+        let top_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), h));
+        let bot_rect = Rect::from_min_size(
+            Pos2::new(rect.left(), rect.bottom() - h),
+            Vec2::new(rect.width(), h),
+        );
+        ui_kit::paint_edge_fade(ui.painter(), top_rect, bg, true, top);
+        ui_kit::paint_edge_fade(ui.painter(), bot_rect, bg, false, bot);
+    }
+
+    /// Left/right gradient fades over a horizontal ScrollArea row.
+    fn paint_row_fades(&self, ui: &Ui, out: &egui::scroll_area::ScrollAreaOutput<()>, bg: Color32) {
+        let rect = out.inner_rect;
+        if rect.width() <= 60.0 {
+            return;
+        }
+        let max_x = (out.content_size.x - rect.width()).max(0.0);
+        let l = (out.state.offset.x / 20.0).clamp(0.0, 1.0);
+        let r = ((max_x - out.state.offset.x) / 20.0).clamp(0.0, 1.0);
+        let w = 24.0_f32.min(rect.width() * 0.12);
+        let left_rect = Rect::from_min_size(rect.min, Vec2::new(w, rect.height()));
+        let right_rect = Rect::from_min_size(
+            Pos2::new(rect.right() - w, rect.top()),
+            Vec2::new(w, rect.height()),
+        );
+        ui_kit::paint_edge_fade_h(ui.painter(), left_rect, bg, true, l);
+        ui_kit::paint_edge_fade_h(ui.painter(), right_rect, bg, false, r);
+    }
+
     fn draw_home_view(&mut self, ui: &mut Ui) {
         let theme = self.theme;
         self.ensure_home_data(ui.ctx());
@@ -2589,7 +2627,7 @@ impl MusicPlayerApp {
             Vec::new()
         };
 
-        ScrollArea::vertical()
+        let home_out = ScrollArea::vertical()
             .id_salt("home_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -2674,7 +2712,7 @@ impl MusicPlayerApp {
                             ))
                         })
                         .collect();
-                    ScrollArea::horizontal()
+                    let quick_out = ScrollArea::horizontal()
                         .id_salt("home_quick_scroll")
                         .auto_shrink([false, true])
                         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
@@ -2705,11 +2743,12 @@ impl MusicPlayerApp {
                                 }
                             });
                         });
+                    self.paint_row_fades(ui, &quick_out, theme.bg_surface);
                 }
 
                 // Playlists
                 heading(ui, theme, self.tr("home_playlists"));
-                ScrollArea::horizontal()
+                let playlists_out = ScrollArea::horizontal()
                     .id_salt("home_playlists_scroll")
                     .auto_shrink([false, true])
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
@@ -2768,6 +2807,7 @@ impl MusicPlayerApp {
                             }
                         });
                     });
+                self.paint_row_fades(ui, &playlists_out, theme.bg_surface);
 
                 // Recently played
                 if !home.recent.is_empty() {
@@ -2780,7 +2820,7 @@ impl MusicPlayerApp {
                             Some((idx, t.title.clone(), t.artist.clone(), t.path.clone()))
                         })
                         .collect();
-                    ScrollArea::horizontal()
+                    let recent_out = ScrollArea::horizontal()
                         .id_salt("home_recent_scroll")
                         .auto_shrink([false, true])
                         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
@@ -2811,12 +2851,13 @@ impl MusicPlayerApp {
                                 }
                             });
                         });
+                    self.paint_row_fades(ui, &recent_out, theme.bg_surface);
                 }
 
                 // Mood mixes
                 if !home.mood_top.is_empty() && self.config.recommendations_enabled {
                     heading(ui, theme, self.tr("home_moods"));
-                    ScrollArea::horizontal()
+                    let moods_out = ScrollArea::horizontal()
                         .id_salt("home_moods_scroll")
                         .auto_shrink([false, true])
                         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
@@ -2849,6 +2890,7 @@ impl MusicPlayerApp {
                                 }
                             });
                         });
+                    self.paint_row_fades(ui, &moods_out, theme.bg_surface);
                 }
 
                 // Detailed recommendations list
@@ -3044,6 +3086,8 @@ impl MusicPlayerApp {
                 }
                 ui.add_space(4.0);
             });
+
+        self.paint_scroll_fades(ui, &home_out, theme.bg_surface);
 
         if let Some(pos) = rec_pos_req.or(if play_all_req { Some(0) } else { None }) {
             let queue: Vec<usize> = home.recs.iter().map(|r| r.track_idx).collect();
@@ -3348,7 +3392,7 @@ impl MusicPlayerApp {
 
         let mut opened_album: Option<String> = None;
 
-        ScrollArea::vertical()
+        let albums_out = ScrollArea::vertical()
             .id_salt("albums_grid_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -3415,6 +3459,8 @@ impl MusicPlayerApp {
                     });
                 }
             });
+
+        self.paint_scroll_fades(ui, &albums_out, theme.bg_surface);
 
         if let Some(name) = opened_album {
             self.active_view = ActiveView::AlbumDetail(name);
@@ -3596,7 +3642,7 @@ impl MusicPlayerApp {
 
         let mut opened_artist: Option<String> = None;
 
-        ScrollArea::vertical()
+        let artists_out = ScrollArea::vertical()
             .id_salt("artists_grid_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -3663,6 +3709,8 @@ impl MusicPlayerApp {
                     });
                 }
             });
+
+        self.paint_scroll_fades(ui, &artists_out, theme.bg_surface);
 
         if let Some(name) = opened_artist {
             self.active_view = ActiveView::ArtistDetail(name);
@@ -3850,7 +3898,7 @@ impl MusicPlayerApp {
             .map(|(i, p)| (i, p.name.clone()))
             .collect();
 
-        ScrollArea::vertical()
+        let table_out = ScrollArea::vertical()
             .id_salt(scroll_id)
             .auto_shrink([false, false])
             .show_rows(ui, row_h, num_rows, |ui, row_range| {
@@ -4105,6 +4153,8 @@ impl MusicPlayerApp {
                     });
                 }
             });
+
+        self.paint_scroll_fades(ui, &table_out, theme.bg_surface);
 
         if let Some(p) = like_toggle_path {
             self.toggle_like(&p);

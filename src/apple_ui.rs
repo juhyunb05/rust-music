@@ -1431,6 +1431,41 @@ pub fn paint_edge_fade(
     painter.add(Shape::mesh(mesh));
 }
 
+/// Smooth GPU-interpolated horizontal edge fade for horizontally scrollable rows
+pub fn paint_edge_fade_h(
+    painter: &egui::Painter,
+    rect: Rect,
+    base_color: Color32,
+    left_to_right: bool,
+    strength: f32,
+) {
+    let strength = strength.clamp(0.0, 1.0);
+    if strength <= 0.005 || rect.width() <= 0.5 || rect.height() <= 0.5 {
+        return;
+    }
+
+    let stops: [f32; 5] = [0.0, 0.25, 0.5, 0.75, 1.0];
+    let mut mesh = egui::Mesh::default();
+
+    for (i, &t) in stops.iter().enumerate() {
+        let x = egui::lerp(rect.left()..=rect.right(), t);
+        let k = if left_to_right { 1.0 - t } else { t };
+        let alpha_factor = k * k * strength;
+        let c = base_color.gamma_multiply(alpha_factor);
+
+        mesh.colored_vertex(Pos2::new(x, rect.top()), c);
+        mesh.colored_vertex(Pos2::new(x, rect.bottom()), c);
+
+        if i > 0 {
+            let base = ((i - 1) * 2) as u32;
+            mesh.add_triangle(base, base + 1, base + 2);
+            mesh.add_triangle(base + 1, base + 3, base + 2);
+        }
+    }
+
+    painter.add(Shape::mesh(mesh));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
