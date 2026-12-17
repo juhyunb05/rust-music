@@ -241,19 +241,16 @@ pub fn paint_icon(painter: &egui::Painter, center: Pos2, size: f32, icon: Icon, 
             );
         }
         Icon::Folder => {
-            let body = Rect::from_min_max(
-                Pos2::new(center.x - r * 0.72, center.y - r * 0.32),
-                Pos2::new(center.x + r * 0.72, center.y + r * 0.56),
-            );
-            painter.rect_stroke(body, CornerRadius::same(2), st, StrokeKind::Inside);
-            // Folder tab
+            // Clean folder outline: tab flows into the body top instead of overlapping a rectangle.
             let pts = vec![
-                Pos2::new(center.x - r * 0.72, center.y - r * 0.30),
-                Pos2::new(center.x - r * 0.72, center.y - r * 0.56),
-                Pos2::new(center.x - r * 0.15, center.y - r * 0.56),
-                Pos2::new(center.x + r * 0.02, center.y - r * 0.32),
+                Pos2::new(center.x - r * 0.74, center.y + r * 0.56),
+                Pos2::new(center.x - r * 0.74, center.y - r * 0.60),
+                Pos2::new(center.x - r * 0.26, center.y - r * 0.60),
+                Pos2::new(center.x - r * 0.04, center.y - r * 0.24),
+                Pos2::new(center.x + r * 0.74, center.y - r * 0.24),
+                Pos2::new(center.x + r * 0.74, center.y + r * 0.56),
             ];
-            painter.add(Shape::line(pts, st));
+            painter.add(Shape::closed_line(pts, st));
         }
         Icon::Search => {
             let c = Pos2::new(center.x - r * 0.12, center.y - r * 0.12);
