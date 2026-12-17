@@ -3989,7 +3989,7 @@ impl MusicPlayerApp {
                             Align2::CENTER_CENTER,
                             &track.format,
                             FontId::monospace(9.5),
-                            theme.text_muted,
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 0xAA),
                         );
                         x += w_fmt;
 
@@ -4000,10 +4000,11 @@ impl MusicPlayerApp {
                                 self.tr("chip_lyrics")
                             };
                             let synced = track.has_synced_lyrics();
-                            let (chip_bg, chip_fg) = if synced {
-                                (theme.accent_tint, theme.accent_text)
+                            let chip_fg = Color32::from_rgba_unmultiplied(255, 255, 255, 0xAA);
+                            let chip_bg = if synced {
+                                theme.accent_tint
                             } else {
-                                (theme.hover_fill, theme.text_secondary)
+                                theme.hover_fill
                             };
                             let chip_font = FontId::proportional(9.5);
                             let chip_w = (ui
