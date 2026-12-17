@@ -2056,7 +2056,7 @@ impl MusicPlayerApp {
                 if ui_kit::sidebar_nav_item(
                     ui,
                     theme,
-                    Icon::HeartFilled,
+                    Icon::Heart,
                     self.tr("nav_likes"),
                     Some(liked_count.to_string()),
                     self.active_view == ActiveView::Likes,
