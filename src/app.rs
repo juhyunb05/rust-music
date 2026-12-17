@@ -4945,60 +4945,74 @@ impl MusicPlayerApp {
         let should_scroll =
             self.config.auto_scroll_subtitles && active_idx != self.last_active_sub_idx;
         let mut seek_to: Option<f64> = None;
-        let scroll_rect = ui.available_rect_before_wrap();
         let active_font_size = self.config.subtitle_font_size + 2.0;
         let inactive_font_size = (self.config.subtitle_font_size - 4.5).max(13.5);
 
-        ScrollArea::vertical()
-            .id_salt("music_lyrics_timeline")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.add_space(20.0);
-                ui.spacing_mut().item_spacing.y = 8.0;
+        let scroll_out = ui
+            .scope(|ui| {
+                ui.style_mut().visuals.widgets.active.fg_stroke.color = theme.text_primary;
+                ScrollArea::vertical()
+                    .id_salt("music_lyrics_timeline")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.add_space(20.0);
+                        ui.spacing_mut().item_spacing.y = 8.0;
 
-                for (i, line) in self.subtitles.lines.iter().enumerate() {
-                    let is_active = active_idx == Some(i);
-                    let is_past = active_idx.is_some_and(|a| i < a);
+                        for (i, line) in self.subtitles.lines.iter().enumerate() {
+                            let is_active = active_idx == Some(i);
+                            let is_past = active_idx.is_some_and(|a| i < a);
 
-                    let fg = if is_active {
-                        if theme.dark { Color32::WHITE } else { Color32::BLACK }
-                    } else if is_past {
-                        theme.text_muted.gamma_multiply(0.75)
-                    } else {
-                        theme.text_secondary.gamma_multiply(0.85)
-                    };
+                            let fg = if is_active {
+                                if theme.dark { Color32::WHITE } else { Color32::BLACK }
+                            } else if is_past {
+                                theme.text_muted.gamma_multiply(0.75)
+                            } else {
+                                theme.text_secondary.gamma_multiply(0.85)
+                            };
 
-                    let row_resp = egui::Frame::NONE
-                        .fill(Color32::TRANSPARENT)
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(egui::Margin::symmetric(10, 7))
-                        .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            let txt = if line.text.is_empty() { "· · ·" } else { &line.text };
-                            let mut rt = egui::RichText::new(txt)
-                                .font(FontId::new(if is_active { active_font_size } else { inactive_font_size }, lyric_bold.clone()))
-                                .color(fg);
-                            if is_active {
-                                rt = rt.strong();
+                            let row_resp = egui::Frame::NONE
+                                .fill(Color32::TRANSPARENT)
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(egui::Margin {
+                                    left: 10,
+                                    right: 14,
+                                    top: 7,
+                                    bottom: 7,
+                                })
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    let txt = if line.text.is_empty() { "· · ·" } else { &line.text };
+                                    let mut rt = egui::RichText::new(txt)
+                                        .font(FontId::new(
+                                            if is_active { active_font_size } else { inactive_font_size },
+                                            lyric_bold.clone(),
+                                        ))
+                                        .color(fg);
+                                    if is_active {
+                                        rt = rt.strong();
+                                    }
+                                    ui.add(egui::Label::new(rt).wrap());
+                                })
+                                .response;
+
+                            let click_resp = row_resp.interact(Sense::click());
+                            if self.subtitles.is_synced {
+                                let ts = format_timestamp(line.start_secs);
+                                click_resp
+                                    .clone()
+                                    .on_hover_text(self.tr("tip_seek_to").replace("{ts}", &ts));
+                                if click_resp.clicked() {
+                                    seek_to = Some(line.start_secs);
+                                }
                             }
-                            ui.add(egui::Label::new(rt).wrap());
-                        })
-                        .response;
-
-                    let click_resp = row_resp.interact(Sense::click());
-                    if self.subtitles.is_synced {
-                        let ts = format_timestamp(line.start_secs);
-                        click_resp.clone().on_hover_text(self.tr("tip_seek_to").replace("{ts}", &ts));
-                        if click_resp.clicked() {
-                            seek_to = Some(line.start_secs);
+                            if is_active && should_scroll {
+                                row_resp.scroll_to_me(Some(Align::Center));
+                            }
                         }
-                    }
-                    if is_active && should_scroll {
-                        row_resp.scroll_to_me(Some(Align::Center));
-                    }
-                }
-                ui.add_space(40.0);
-            });
+                        ui.add_space(40.0);
+                    })
+            })
+            .inner;
 
         self.last_active_sub_idx = active_idx;
         if let Some(target_secs) = seek_to {
@@ -5007,17 +5021,26 @@ impl MusicPlayerApp {
             }
         }
 
+        let scroll_rect = scroll_out.inner_rect;
         if scroll_rect.height() > 70.0 {
+            let max_scroll = (scroll_out.content_size.y - scroll_rect.height()).max(0.0);
+            let top_strength = (scroll_out.state.offset.y / 20.0).clamp(0.0, 1.0);
+            let bot_strength = ((max_scroll - scroll_out.state.offset.y) / 20.0).clamp(0.0, 1.0);
+            // Leave the scrollbar gutter uncovered so the fade only softens lyrics text.
+            let fade_right = (scroll_rect.right() - 10.0).max(scroll_rect.left());
+            let top_h = 28.0_f32.min(scroll_rect.height() * 0.25);
+            let bot_h = 32.0_f32.min(scroll_rect.height() * 0.25);
+
             let top_fade = Rect::from_min_max(
                 scroll_rect.min,
-                Pos2::new(scroll_rect.right(), scroll_rect.top() + 24.0),
+                Pos2::new(fade_right, scroll_rect.top() + top_h),
             );
             let bot_fade = Rect::from_min_max(
-                Pos2::new(scroll_rect.left(), scroll_rect.bottom() - 28.0),
-                scroll_rect.max,
+                Pos2::new(scroll_rect.left(), scroll_rect.bottom() - bot_h),
+                Pos2::new(fade_right, scroll_rect.bottom()),
             );
-            ui_kit::paint_edge_fade(ui.painter(), top_fade, theme.bg_lyrics, true);
-            ui_kit::paint_edge_fade(ui.painter(), bot_fade, theme.bg_lyrics, false);
+            ui_kit::paint_edge_fade(ui.painter(), top_fade, theme.bg_lyrics, true, top_strength);
+            ui_kit::paint_edge_fade(ui.painter(), bot_fade, theme.bg_lyrics, false, bot_strength);
         }
     }
 

@@ -133,7 +133,22 @@ pub fn apply_style(ctx: &egui::Context, theme: Theme) {
 
     style.spacing.item_spacing = Vec2::new(8.0, 6.0);
     style.spacing.button_padding = Vec2::new(10.0, 5.0);
-    style.spacing.scroll = egui::style::ScrollStyle::floating();
+    style.spacing.scroll = egui::style::ScrollStyle {
+        floating: true,
+        bar_width: 6.0,
+        handle_min_length: 24.0,
+        bar_inner_margin: 4.0,
+        bar_outer_margin: 2.0,
+        floating_width: 3.0,
+        floating_allocated_width: 0.0,
+        foreground_color: true,
+        dormant_background_opacity: 0.0,
+        active_background_opacity: 0.0,
+        interact_background_opacity: 0.0,
+        dormant_handle_opacity: 0.16,
+        active_handle_opacity: 0.45,
+        interact_handle_opacity: 0.72,
+    };
 
     ctx.set_style(style);
 }
@@ -1334,29 +1349,37 @@ pub fn paint_album_tile(
     }
 }
 
-/// Multi-stop smooth vertical edge fade for scrollable lyrics
+/// Smooth GPU-interpolated vertical edge fade for scrollable lyrics
 pub fn paint_edge_fade(
     painter: &egui::Painter,
     rect: Rect,
     base_color: Color32,
     top_to_bottom: bool,
+    strength: f32,
 ) {
-    let steps = 10;
-    let h = rect.height() / steps as f32;
-    for i in 0..steps {
-        let frac = (i as f32 + 0.5) / steps as f32;
-        let eased = if top_to_bottom {
-            let k = 1.0 - frac;
-            k * k
-        } else {
-            frac * frac
-        };
-        let alpha = (eased * 250.0) as u8;
-        let strip = Rect::from_min_max(
-            Pos2::new(rect.left(), rect.top() + i as f32 * h),
-            Pos2::new(rect.right(), rect.top() + (i + 1) as f32 * h + 0.6),
-        );
-        let c = Color32::from_rgba_unmultiplied(base_color.r(), base_color.g(), base_color.b(), alpha);
-        painter.rect_filled(strip, CornerRadius::ZERO, c);
+    let strength = strength.clamp(0.0, 1.0);
+    if strength <= 0.005 || rect.width() <= 0.5 || rect.height() <= 0.5 {
+        return;
     }
+
+    let stops: [f32; 5] = [0.0, 0.25, 0.5, 0.75, 1.0];
+    let mut mesh = egui::Mesh::default();
+
+    for (i, &t) in stops.iter().enumerate() {
+        let y = egui::lerp(rect.top()..=rect.bottom(), t);
+        let k = if top_to_bottom { 1.0 - t } else { t };
+        let alpha_factor = k * k * strength;
+        let c = base_color.gamma_multiply(alpha_factor);
+
+        mesh.colored_vertex(Pos2::new(rect.left(), y), c);
+        mesh.colored_vertex(Pos2::new(rect.right(), y), c);
+
+        if i > 0 {
+            let base = ((i - 1) * 2) as u32;
+            mesh.add_triangle(base, base + 1, base + 2);
+            mesh.add_triangle(base + 1, base + 3, base + 2);
+        }
+    }
+
+    painter.add(Shape::mesh(mesh));
 }
