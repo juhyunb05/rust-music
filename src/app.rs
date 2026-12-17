@@ -1570,7 +1570,7 @@ impl MusicPlayerApp {
         // 2. Left Brand Zone + Left/Right Panel Toggles
         let left_rect = Rect::from_min_max(
             Pos2::new(bar_rect.left() + 16.0, bar_rect.top()),
-            Pos2::new(bar_rect.left() + 176.0, bar_rect.bottom()),
+            Pos2::new(bar_rect.left() + 208.0, bar_rect.bottom()),
         );
         let mut left_ui = ui.new_child(
             egui::UiBuilder::new()
@@ -1590,7 +1590,7 @@ impl MusicPlayerApp {
             Color32::WHITE,
         );
         left_ui.label(
-            egui::RichText::new("Music")
+            egui::RichText::new("Rust Music")
                 .size(14.0)
                 .strong()
                 .color(theme.text_primary),

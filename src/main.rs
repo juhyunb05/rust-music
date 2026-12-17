@@ -17,8 +17,35 @@ use std::time::Instant;
 
 pub static PROC_START: OnceLock<Instant> = OnceLock::new();
 
+/// User data folder under %APPDATA%.
+pub const APPDATA_DIR: &str = "RustMusic";
+const LEGACY_APPDATA_DIR: &str = "NTMusicPlayer";
+
+fn migrate_legacy_dir(base: &std::path::Path) {
+    let new_dir = base.join(APPDATA_DIR);
+    let old_dir = base.join(LEGACY_APPDATA_DIR);
+    if !new_dir.exists() && old_dir.is_dir() {
+        let _ = std::fs::rename(&old_dir, &new_dir);
+    }
+}
+
+/// Move pre-rename data to the new location so existing config, cache and playlists survive.
+fn migrate_legacy_data() {
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        migrate_legacy_dir(&std::path::PathBuf::from(appdata));
+    }
+    for (old, new) in [
+        ("nt_music_player_config.json", "rustmusic_config.json"),
+        ("nt_music_player_cache.json", "rustmusic_cache.json"),
+    ] {
+        if !std::path::Path::new(new).exists() && std::path::Path::new(old).exists() {
+            let _ = std::fs::rename(old, new);
+        }
+    }
+}
+
 /// Startup instrumentation: writes timestamped lines to
-/// %APPDATA%\NTMusicPlayer\startup.log (rewritten each launch).
+/// %APPDATA%\RustMusic\startup.log (rewritten each launch).
 pub fn slog(msg: &str) {
     use std::sync::Mutex;
     static LINES: Mutex<Option<Vec<String>>> = Mutex::new(None);
@@ -30,7 +57,7 @@ pub fn slog(msg: &str) {
     buf.push(line);
     let text = buf.join("\n");
     if let Ok(appdata) = std::env::var("APPDATA") {
-        let dir = std::path::PathBuf::from(appdata).join("NTMusicPlayer");
+        let dir = std::path::PathBuf::from(appdata).join(APPDATA_DIR);
         if let Ok(mut f) = std::fs::OpenOptions::new()
             .create(true)
             .write(true)
@@ -317,6 +344,7 @@ fn load_window_icon() -> Option<Arc<egui::IconData>> {
 }
 
 fn main() -> eframe::Result<()> {
+    migrate_legacy_data();
     PROC_START.set(Instant::now()).ok();
     if let Some(d) = loader_elapsed() {
         slog(&format!("main entry (process creation -> main: {d:?})"));
@@ -324,7 +352,7 @@ fn main() -> eframe::Result<()> {
         slog("main entry");
     }
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("Music")
+        .with_title("Rust Music")
         .with_inner_size([1240.0, 780.0])
         .with_min_inner_size([880.0, 560.0])
         .with_decorations(false);
@@ -341,7 +369,7 @@ fn main() -> eframe::Result<()> {
     };
 
     eframe::run_native(
-        "Music",
+        "Rust Music",
         options,
         Box::new(move |cc| {
             slog("run_native callback entered (window created)");
@@ -357,4 +385,27 @@ fn main() -> eframe::Result<()> {
             Ok(Box::new(app))
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_appdata_moves_to_new_dir() {
+        let base = std::env::temp_dir().join(format!("rustmusic_migrate_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let old = base.join(LEGACY_APPDATA_DIR);
+        std::fs::create_dir_all(old.join("Playlists")).unwrap();
+        std::fs::write(old.join("config.json"), "keep").unwrap();
+
+        migrate_legacy_dir(&base);
+
+        assert_eq!(
+            std::fs::read_to_string(base.join(APPDATA_DIR).join("config.json")).unwrap(),
+            "keep"
+        );
+        assert!(!old.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

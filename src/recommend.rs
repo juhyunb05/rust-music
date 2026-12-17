@@ -45,7 +45,7 @@ pub fn path_key(path: &Path) -> String {
 
 fn appdata_dir() -> PathBuf {
     if let Ok(appdata) = std::env::var("APPDATA") {
-        let dir = PathBuf::from(appdata).join("NTMusicPlayer");
+        let dir = PathBuf::from(appdata).join(crate::APPDATA_DIR);
         let _ = std::fs::create_dir_all(&dir);
         return dir;
     }

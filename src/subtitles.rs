@@ -567,7 +567,7 @@ pub fn lrc_cache_file_for(audio_path: &Path) -> PathBuf {
     audio_path.to_string_lossy().to_lowercase().hash(&mut hasher);
     let hash = hasher.finish();
     if let Ok(appdata) = std::env::var("APPDATA") {
-        let dir = PathBuf::from(appdata).join("NTMusicPlayer").join("lrc_cache");
+        let dir = PathBuf::from(appdata).join(crate::APPDATA_DIR).join("lrc_cache");
         let _ = std::fs::create_dir_all(&dir);
         return dir.join(format!("{:016x}.lrc", hash));
     }

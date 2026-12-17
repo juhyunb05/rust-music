@@ -469,11 +469,11 @@ pub fn format_duration(secs: f64) -> String {
 
 pub fn library_cache_path() -> PathBuf {
     if let Ok(appdata) = std::env::var("APPDATA") {
-        let dir = PathBuf::from(appdata).join("NTMusicPlayer");
+        let dir = PathBuf::from(appdata).join(crate::APPDATA_DIR);
         let _ = std::fs::create_dir_all(&dir);
         return dir.join("library_cache.json");
     }
-    PathBuf::from("nt_music_player_cache.json")
+    PathBuf::from("rustmusic_cache.json")
 }
 
 /// Stream-parse the library cache, sending each batch of tracks as soon as it is

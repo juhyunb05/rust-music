@@ -2251,27 +2251,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nt_music_player"
-version = "0.1.0"
-dependencies = [
- "eframe",
- "egui",
- "encoding_rs",
- "image",
- "lofty",
- "rand 0.8.8",
- "raw-window-handle",
- "rfd",
- "rodio",
- "serde",
- "serde_json",
- "symphonia",
- "ureq",
- "walkdir",
- "winresource",
-]
-
-[[package]]
 name = "num-derive"
 version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3154,6 +3133,27 @@ dependencies = [
  "ring",
  "rustls-pki-types",
  "untrusted",
+]
+
+[[package]]
+name = "rustmusic"
+version = "0.1.0"
+dependencies = [
+ "eframe",
+ "egui",
+ "encoding_rs",
+ "image",
+ "lofty",
+ "rand 0.8.8",
+ "raw-window-handle",
+ "rfd",
+ "rodio",
+ "serde",
+ "serde_json",
+ "symphonia",
+ "ureq",
+ "walkdir",
+ "winresource",
 ]
 
 [[package]]

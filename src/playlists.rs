@@ -35,7 +35,7 @@ pub fn default_playlists_dir() -> PathBuf {
         return dir;
     }
     if let Ok(appdata) = std::env::var("APPDATA") {
-        let dir = PathBuf::from(appdata).join("NTMusicPlayer").join("Playlists");
+        let dir = PathBuf::from(appdata).join(crate::APPDATA_DIR).join("Playlists");
         let _ = std::fs::create_dir_all(&dir);
         return dir;
     }
@@ -225,7 +225,7 @@ pub fn save_playlist(pl: &Playlist, lang: Lang) -> Result<(), String> {
             xml.push_str("<?wpl version=\"1.0\"?>\r\n");
             xml.push_str("<smil>\r\n");
             xml.push_str("    <head>\r\n");
-            xml.push_str("        <meta name=\"Generator\" content=\"MusicPlayer\"/>\r\n");
+            xml.push_str("        <meta name=\"Generator\" content=\"Rust Music\"/>\r\n");
             xml.push_str(&format!(
                 "        <meta name=\"ItemCount\" content=\"{}\"/>\r\n",
                 pl.tracks.len()

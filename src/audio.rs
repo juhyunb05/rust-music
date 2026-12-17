@@ -798,7 +798,7 @@ mod tests {
 
     #[test]
     fn seekable_file_source_reports_byte_len() {
-        let p = std::env::temp_dir().join("nt_music_player_test_bytelen.wav");
+        let p = std::env::temp_dir().join("rustmusic_test_bytelen.wav");
         write_test_wav(&p, 44100, 0.5);
         let f = File::open(&p).unwrap();
         let src = SeekableFileSource::from_file(f);
@@ -809,7 +809,7 @@ mod tests {
 
     #[test]
     fn symphonia_source_seeks_forward_backward_and_end_without_error() {
-        let p = std::env::temp_dir().join("nt_music_player_test_seek.wav");
+        let p = std::env::temp_dir().join("rustmusic_test_seek.wav");
         write_test_wav(&p, 44100, 2.0);
         let mut src = SymphoniaSource::open_file(&p, File::open(&p).unwrap()).unwrap();
         assert_eq!(src.channels(), 1);

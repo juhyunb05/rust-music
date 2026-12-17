@@ -1,8 +1,13 @@
 [package]
-name = "nt_music_player"
+name = "rustmusic"
 version = "0.1.0"
 edition = "2021"
-description = "Windows NT 4.0 style Music Player with full metadata search and real-time subtitles"
+description = "Rust Music - Windows NT 4.0 style music player with full metadata search and real-time subtitles"
+
+[package.metadata.winresource]
+ProductName = "Rust Music"
+FileDescription = "Rust Music"
+OriginalFilename = "rustmusic.exe"
 
 [dependencies]
 eframe = { version = "0.31", features = ["glow", "wgpu"] }
