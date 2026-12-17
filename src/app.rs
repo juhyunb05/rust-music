@@ -5683,9 +5683,10 @@ impl MusicPlayerApp {
         // Fixed vertical cost: collapse row + title/artist/album + actions +
         // seek + transport rows plus their paddings (~334 at full scale).
         let fixed_h = 334.0 * vscale;
+        // Art grows to fill whatever space the pane has left, on both axes.
         let art_size = (left_inner.width() - 40.0)
             .min(left_inner.height() - fixed_h)
-            .clamp(80.0, 320.0);
+            .max(80.0);
 
         left_ui.add_space(((left_inner.height() - art_size - fixed_h) * 0.30).max(0.0));
         left_ui.vertical_centered(|ui| {
@@ -5817,8 +5818,10 @@ impl MusicPlayerApp {
                 });
 
                 ui.add_space(10.0 * vscale);
+                // Seek bar spans 1.2x the album art width, never wider than the pane.
+                let seek_w = (art_size * 1.2).min(left_inner.width());
                 ui.horizontal(|ui| {
-                    self.draw_seek_bar(ui, theme, left_inner.width());
+                    self.draw_seek_bar(ui, theme, seek_w);
                 });
                 ui.add_space(4.0 * vscale);
                 ui.horizontal(|ui| {
