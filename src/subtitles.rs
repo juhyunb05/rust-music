@@ -239,6 +239,35 @@ pub fn find_sidecar_subtitle(audio_path: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Parse lyrics embedded in file metadata: synced LRC/SRT when timestamps exist,
+/// otherwise plain lines. No sidecar or cache involvement.
+pub fn parse_embedded_lyrics(text: &str) -> SubtitleTrack {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return SubtitleTrack::default();
+    }
+    let mut lrc = parse_lrc(trimmed);
+    if lrc.is_synced && !lrc.is_empty() {
+        lrc.source = SubtitleSource::EmbeddedSynced;
+        return lrc;
+    }
+    let mut srt = parse_srt_or_vtt(trimmed);
+    if srt.is_synced && !srt.is_empty() {
+        srt.source = SubtitleSource::EmbeddedSynced;
+        return srt;
+    }
+    let plain = parse_plain_lyrics(trimmed);
+    if plain.is_empty() {
+        return SubtitleTrack::default();
+    }
+    SubtitleTrack {
+        lines: plain,
+        is_synced: false,
+        source: SubtitleSource::EmbeddedUnsynced,
+        file_offset_ms: 0,
+    }
+}
+
 /// Load subtitles for an audio track: prioritizes sidecar file, then embedded synced lyrics,
 /// then cached LRC, then embedded unsynced lyrics.
 pub fn load_subtitles_for_track(audio_path: &Path, embedded_lyrics: Option<&str>) -> SubtitleTrack {
@@ -253,27 +282,12 @@ pub fn load_subtitles_for_track(audio_path: &Path, embedded_lyrics: Option<&str>
 
     let mut embedded_unsynced: Option<SubtitleTrack> = None;
     if let Some(text) = embedded_lyrics {
-        let trimmed = text.trim();
-        if !trimmed.is_empty() {
-            let mut lrc = parse_lrc(trimmed);
-            if lrc.is_synced && !lrc.is_empty() {
-                lrc.source = SubtitleSource::EmbeddedSynced;
-                return lrc;
-            }
-            let mut srt = parse_srt_or_vtt(trimmed);
-            if srt.is_synced && !srt.is_empty() {
-                srt.source = SubtitleSource::EmbeddedSynced;
-                return srt;
-            }
-            let plain = parse_plain_lyrics(trimmed);
-            if !plain.is_empty() {
-                embedded_unsynced = Some(SubtitleTrack {
-                    lines: plain,
-                    is_synced: false,
-                    source: SubtitleSource::EmbeddedUnsynced,
-                    file_offset_ms: 0,
-                });
-            }
+        let embedded = parse_embedded_lyrics(text);
+        if embedded.is_synced {
+            return embedded;
+        }
+        if !embedded.is_empty() {
+            embedded_unsynced = Some(embedded);
         }
     }
 

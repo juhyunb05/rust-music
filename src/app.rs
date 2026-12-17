@@ -17,8 +17,8 @@ use crate::recommend::{
 };
 use crate::subtitles::{
     fetch_synced_lyrics_async, format_timestamp, load_subtitle_file, load_subtitles_for_track,
-    lrc_cache_file_for, save_lrc_sidecar, save_lyrics_sidecar, LyricsFetchResult, SubtitleLine,
-    SubtitleSource, SubtitleTrack,
+    lrc_cache_file_for, parse_embedded_lyrics, save_lrc_sidecar, save_lyrics_sidecar,
+    LyricsFetchResult, SubtitleLine, SubtitleSource, SubtitleTrack,
 };
 use egui::{
     Align, Align2, Color32, ColorImage, CornerRadius, FontId, Id, Key, Layout, Pos2, Rect,
@@ -1033,6 +1033,25 @@ impl MusicPlayerApp {
             tx,
             lang,
         );
+    }
+
+    /// Toggle the lyrics view between the online/cached synced version and the
+    /// lyrics embedded in the file's metadata (which the edit button then edits).
+    fn toggle_embedded_lyrics(&mut self) {
+        let Some(track) = self.playing_track_idx.and_then(|i| self.tracks.get(i)).cloned() else {
+            return;
+        };
+        let showing_embedded = matches!(
+            self.subtitles.source,
+            SubtitleSource::EmbeddedSynced | SubtitleSource::EmbeddedUnsynced
+        );
+        self.subtitles = if showing_embedded {
+            load_subtitles_for_track(&track.path, track.embedded_lyrics.as_deref())
+        } else {
+            parse_embedded_lyrics(track.embedded_lyrics.as_deref().unwrap_or(""))
+        };
+        self.subtitle_offset_ms = self.config.lyrics_sync_offset_ms;
+        self.reset_active_lyric();
     }
 
     fn add_directory(&mut self) {
@@ -4952,6 +4971,44 @@ impl MusicPlayerApp {
                     ui.painter().circle_filled(dr.center(), 3.2, dot_col);
                     ui.label(egui::RichText::new(status_txt).size(11.0).color(theme.text_muted))
                         .on_hover_text(self.subtitles.source.label(self.lang()));
+                }
+                // Toggle between online/cached lyrics and the file's embedded metadata lyrics.
+                if let Some(track) = self.playing_track_idx.and_then(|i| self.tracks.get(i)) {
+                    let has_embedded = track
+                        .embedded_lyrics
+                        .as_ref()
+                        .is_some_and(|l| !l.trim().is_empty());
+                    let showing_embedded = matches!(
+                        self.subtitles.source,
+                        SubtitleSource::EmbeddedSynced | SubtitleSource::EmbeddedUnsynced
+                    );
+                    // While showing embedded lyrics, only offer the toggle when an
+                    // online/cached version exists to switch back to.
+                    let can_toggle = has_embedded
+                        && (!showing_embedded
+                            || lrc_cache_file_for(&track.path).is_file()
+                            || track.has_sidecar_subtitle);
+                    if can_toggle {
+                        let (label, icon, tip) = if showing_embedded {
+                            (
+                                self.tr("lyrics_toggle_online"),
+                                Icon::Refresh,
+                                self.tr("tip_lyrics_toggle_online"),
+                            )
+                        } else {
+                            (
+                                self.tr("lyrics_toggle_embedded"),
+                                Icon::Lyrics,
+                                self.tr("tip_lyrics_toggle_embedded"),
+                            )
+                        };
+                        if ui_kit::button(ui, theme, label, Some(icon), ButtonVariant::Secondary, 24.0)
+                            .on_hover_text(tip)
+                            .clicked()
+                        {
+                            self.toggle_embedded_lyrics();
+                        }
+                    }
                 }
             }
 
