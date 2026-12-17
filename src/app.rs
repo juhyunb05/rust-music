@@ -2198,21 +2198,21 @@ impl MusicPlayerApp {
             title: &str,
             sub: &str,
             fallback: Icon,
-        ) -> egui::Response {
+        ) -> (egui::Response, Rect) {
             let pad = 8.0;
             let art_sz = (card_w - pad * 2.0).max(40.0);
             let card_h = pad + art_sz + 8.0 + 18.0 + 17.0 + pad;
             let (rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
+            let art_rect = Rect::from_min_size(
+                Pos2::new(rect.left() + pad, rect.top() + pad),
+                Vec2::splat(art_sz),
+            );
             if ui.is_rect_visible(rect) {
                 let hovered = resp.hovered();
                 if hovered {
                     ui.painter()
                         .rect_filled(rect, CornerRadius::same(10), theme.bg_elevated);
                 }
-                let art_rect = Rect::from_min_size(
-                    Pos2::new(rect.left() + pad, rect.top() + pad),
-                    Vec2::splat(art_sz),
-                );
                 ui_kit::paint_rounded_art(ui, art_rect, theme, tex, 8, fallback);
                 if hovered {
                     ui.painter()
@@ -2248,7 +2248,7 @@ impl MusicPlayerApp {
                     theme.text_secondary,
                 );
             }
-            resp
+            (resp, Rect::from_center_size(art_rect.center(), Vec2::splat(38.0)))
         }
 
         fn mood_card(
@@ -2310,6 +2310,7 @@ impl MusicPlayerApp {
         let mut play_all_req = false;
         let mut mood_req: Option<String> = None;
         let mut recent_pos_req: Option<usize> = None;
+        let mut play_playlist: Option<usize> = None;
         let mut open_playlist: Option<usize> = None;
         let mut request_new_playlist = false;
         let audio_playing = self.audio.state() == PlaybackState::Playing;
@@ -2519,6 +2520,7 @@ impl MusicPlayerApp {
                                         artist_lbl,
                                         Icon::MusicNote,
                                     )
+                                    .0
                                     .clicked()
                                     {
                                         rec_pos_req = Some(pos);
@@ -2541,7 +2543,7 @@ impl MusicPlayerApp {
                                 let sub = self
                                     .tr("pl_count")
                                     .replace("{count}", &pl.count.to_string());
-                                if cover_card(
+                                let (pl_resp, pl_play_rect) = cover_card(
                                     ui,
                                     theme,
                                     tex.as_ref(),
@@ -2549,10 +2551,16 @@ impl MusicPlayerApp {
                                     &pl.name,
                                     &sub,
                                     Icon::Playlist,
-                                )
-                                .clicked()
-                                {
-                                    open_playlist = Some(pl.idx);
+                                );
+                                if pl_resp.clicked() {
+                                    let on_play = pl_resp
+                                        .interact_pointer_pos()
+                                        .is_some_and(|p| pl_play_rect.contains(p));
+                                    if on_play {
+                                        play_playlist = Some(pl.idx);
+                                    } else {
+                                        open_playlist = Some(pl.idx);
+                                    }
                                 }
                             }
                             let pl_card_h = 8.0 + 134.0 + 8.0 + 18.0 + 17.0 + 8.0;
@@ -2616,6 +2624,7 @@ impl MusicPlayerApp {
                                         artist_lbl,
                                         Icon::MusicNote,
                                     )
+                                    .0
                                     .clicked()
                                     {
                                         recent_pos_req = Some(pos);
@@ -2863,6 +2872,19 @@ impl MusicPlayerApp {
             self.play_mood_mix(&mood);
         } else if let Some(pos) = recent_pos_req {
             self.play_queued(home.recent.clone(), pos);
+        }
+        if let Some(pi) = play_playlist {
+            let indices: Vec<usize> = self
+                .playlists
+                .get(pi)
+                .map(|pl| {
+                    pl.tracks
+                        .iter()
+                        .filter_map(|p| self.tracks.iter().position(|t| paths_equal(&t.path, p)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            self.play_queued(indices, 0);
         }
         if let Some(pi) = open_playlist {
             self.active_view = ActiveView::Playlist(pi);
