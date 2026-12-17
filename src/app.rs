@@ -983,16 +983,20 @@ impl MusicPlayerApp {
                 .filter(|(_, t)| t.has_subtitles() && (q.is_empty() || t.matches_query(q)))
                 .map(|(i, _)| i)
                 .collect(),
-            ActiveView::AlbumDetail(album_name) => self
-                .tracks
-                .iter()
-                .enumerate()
-                .filter(|(_, t)| {
-                    Self::track_album_label(t, self.lang()) == album_name.as_str()
-                        && (q.is_empty() || t.matches_query(q))
-                })
-                .map(|(i, _)| i)
-                .collect(),
+            ActiveView::AlbumDetail(album_name) => {
+                let mut indices: Vec<usize> = self
+                    .tracks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, t)| {
+                        Self::track_album_label(t, self.lang()) == album_name.as_str()
+                            && (q.is_empty() || t.matches_query(q))
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                indices.sort_by_key(|&i| self.tracks[i].track_number.unwrap_or(u32::MAX));
+                indices
+            }
             ActiveView::ArtistDetail(artist_name) => self
                 .tracks
                 .iter()
@@ -3537,8 +3541,9 @@ impl MusicPlayerApp {
         let w_artist = flex * 0.28;
         let w_album = flex * 0.28;
 
-        let cur_sort_col = self.sort_col;
-        let cur_sort_asc = self.sort_asc;
+        let fixed_album_order = matches!(self.active_view, ActiveView::AlbumDetail(_));
+        let cur_sort_col = if fixed_album_order { SortColumn::TrackNum } else { self.sort_col };
+        let cur_sort_asc = if fixed_album_order { true } else { self.sort_asc };
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             let ind = |c: SortColumn| {
@@ -3548,39 +3553,46 @@ impl MusicPlayerApp {
                     None
                 }
             };
-            if ui_kit::column_header(ui, theme, "#", ind(SortColumn::TrackNum), w_num, false)
-                .clicked()
+            if !fixed_album_order
+                && ui_kit::column_header(ui, theme, "#", ind(SortColumn::TrackNum), w_num, false)
+                    .clicked()
             {
                 self.toggle_sort(SortColumn::TrackNum);
             }
-            if ui_kit::column_header(ui, theme, self.tr("col_title"), ind(SortColumn::Title), w_title, false)
-                .clicked()
+            if !fixed_album_order
+                && ui_kit::column_header(ui, theme, self.tr("col_title"), ind(SortColumn::Title), w_title, false)
+                    .clicked()
             {
                 self.toggle_sort(SortColumn::Title);
             }
-            if ui_kit::column_header(ui, theme, self.tr("nav_artists"), ind(SortColumn::Artist), w_artist, false)
-                .clicked()
+            if !fixed_album_order
+                && ui_kit::column_header(ui, theme, self.tr("nav_artists"), ind(SortColumn::Artist), w_artist, false)
+                    .clicked()
             {
                 self.toggle_sort(SortColumn::Artist);
             }
-            if ui_kit::column_header(ui, theme, self.tr("nav_albums"), ind(SortColumn::Album), w_album, false)
-                .clicked()
+            if !fixed_album_order
+                && ui_kit::column_header(ui, theme, self.tr("nav_albums"), ind(SortColumn::Album), w_album, false)
+                    .clicked()
             {
                 self.toggle_sort(SortColumn::Album);
             }
             ui.add_space(w_like);
-            if ui_kit::column_header(ui, theme, self.tr("col_format"), ind(SortColumn::Format), w_fmt, false)
-                .clicked()
+            if !fixed_album_order
+                && ui_kit::column_header(ui, theme, self.tr("col_format"), ind(SortColumn::Format), w_fmt, false)
+                    .clicked()
             {
                 self.toggle_sort(SortColumn::Format);
             }
-            if ui_kit::column_header(ui, theme, self.tr("chip_lyrics"), ind(SortColumn::Subtitle), w_sub, false)
-                .clicked()
+            if !fixed_album_order
+                && ui_kit::column_header(ui, theme, self.tr("chip_lyrics"), ind(SortColumn::Subtitle), w_sub, false)
+                    .clicked()
             {
                 self.toggle_sort(SortColumn::Subtitle);
             }
-            if ui_kit::column_header(ui, theme, self.tr("col_duration"), ind(SortColumn::Duration), w_dur, true)
-                .clicked()
+            if !fixed_album_order
+                && ui_kit::column_header(ui, theme, self.tr("col_duration"), ind(SortColumn::Duration), w_dur, true)
+                    .clicked()
             {
                 self.toggle_sort(SortColumn::Duration);
             }
