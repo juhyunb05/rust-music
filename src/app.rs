@@ -3751,7 +3751,7 @@ impl MusicPlayerApp {
     fn draw_track_table(&mut self, ui: &mut Ui, playlist_idx: Option<usize>, scroll_id: &str) {
         let theme = self.theme;
         let total_w = ui.available_width();
-        let w_art = 40.0;
+        let w_art = 32.0;
         let w_num = 36.0;
         let w_like = 30.0;
         let w_fmt = 52.0;
