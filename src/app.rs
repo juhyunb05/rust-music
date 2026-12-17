@@ -5078,13 +5078,17 @@ impl MusicPlayerApp {
             let top_h = 28.0_f32.min(scroll_rect.height() * 0.25);
             let bot_h = 32.0_f32.min(scroll_rect.height() * 0.25);
 
+            // Content is clipped with clip_rect_margin outside inner_rect, so extend fades past it.
+            let clip_margin = ui.visuals().clip_rect_margin;
+            let fade_top = (scroll_rect.top() - clip_margin).max(ui.clip_rect().top());
+            let fade_bottom = (scroll_rect.bottom() + clip_margin).min(ui.clip_rect().bottom());
             let top_fade = Rect::from_min_max(
-                scroll_rect.min,
+                Pos2::new(scroll_rect.left(), fade_top),
                 Pos2::new(fade_right, scroll_rect.top() + top_h),
             );
             let bot_fade = Rect::from_min_max(
                 Pos2::new(scroll_rect.left(), scroll_rect.bottom() - bot_h),
-                Pos2::new(fade_right, scroll_rect.bottom()),
+                Pos2::new(fade_right, fade_bottom),
             );
             ui_kit::paint_edge_fade(ui.painter(), top_fade, theme.bg_lyrics, true, top_strength);
             ui_kit::paint_edge_fade(ui.painter(), bot_fade, theme.bg_lyrics, false, bot_strength);
