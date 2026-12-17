@@ -2276,7 +2276,9 @@ impl MusicPlayerApp {
             ActiveView::Directories => self.draw_directories_view(&mut content_ui),
         }
 
-        // Re-carve the rounded corners over full-bleed scroll content.
+        // Re-carve the rounded corners over full-bleed scroll content: paint only
+        // the crescent (corner square minus quarter disc) with the window fill,
+        // leaving content inside the arc untouched.
         let r = 12.0;
         for (cx, cy, sx, sy) in [
             (card.left(), card.top(), 1.0_f32, 1.0_f32),
@@ -2284,14 +2286,36 @@ impl MusicPlayerApp {
             (card.left(), card.bottom(), 1.0, -1.0),
             (card.right(), card.bottom(), -1.0, -1.0),
         ] {
-            let sq = Rect::from_min_size(
-                Pos2::new(cx.min(cx + sx * r), cy.min(cy + sy * r)),
-                Vec2::splat(r),
-            );
-            ui.painter().rect_filled(sq, CornerRadius::ZERO, theme.bg_elevated);
-            ui.painter()
-                .with_clip_rect(sq)
-                .circle_filled(Pos2::new(cx + sx * r, cy + sy * r), r, theme.bg_surface);
+            let center = Pos2::new(cx + sx * r, cy + sy * r);
+            let a0 = if sy > 0.0 {
+                -std::f32::consts::FRAC_PI_2
+            } else {
+                std::f32::consts::FRAC_PI_2
+            };
+            let da = if sx * sy > 0.0 {
+                -std::f32::consts::FRAC_PI_2
+            } else {
+                std::f32::consts::FRAC_PI_2
+            };
+            let seg = 12;
+            let mut mesh = egui::epaint::Mesh::default();
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: Pos2::new(cx, cy),
+                uv: Pos2::ZERO,
+                color: theme.bg_elevated,
+            });
+            for i in 0..=seg {
+                let a = a0 + da * (i as f32 / seg as f32);
+                mesh.vertices.push(egui::epaint::Vertex {
+                    pos: center + r * Vec2::new(a.cos(), a.sin()),
+                    uv: Pos2::ZERO,
+                    color: theme.bg_elevated,
+                });
+            }
+            for i in 1..=seg {
+                mesh.indices.extend_from_slice(&[0, i, i + 1]);
+            }
+            ui.painter().add(egui::epaint::Shape::mesh(mesh));
         }
     }
 
