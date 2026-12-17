@@ -11,6 +11,10 @@ use crate::playlists::{
     create_wpl_playlist, default_playlists_dir, delete_playlist_file, load_all_playlists,
     load_playlist_file, paths_equal, save_playlist, sync_favorites_wpl, Playlist, PlaylistFormat,
 };
+use crate::recommend::{
+    self, AnalysisJob, AnalysisOutcome, AnalysisStore, HomeData, ListenSession, ListeningHistory,
+    RecReason,
+};
 use crate::subtitles::{
     fetch_synced_lyrics_async, format_timestamp, load_subtitle_file, load_subtitles_for_track,
     lrc_cache_file_for, save_lrc_sidecar, save_lyrics_sidecar, LyricsFetchResult, SubtitleLine,
@@ -25,10 +29,11 @@ use rand::Rng;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ActiveView {
+    Home,
     AllSongs,
     Albums,
     AlbumDetail(String),
@@ -129,6 +134,21 @@ pub struct MusicPlayerApp {
     library_load_rx: Option<Receiver<StartupMsg>>,
     pending_startup_scan: bool,
 
+    // Home: audio analysis, listening history & recommendations
+    analysis: AnalysisStore,
+    history: ListeningHistory,
+    analysis_tx: Sender<AnalysisJob>,
+    analysis_rx: Receiver<AnalysisOutcome>,
+    analysis_scheduled: HashSet<String>,
+    analysis_last_save: Instant,
+    listen_session: ListenSession,
+    listen_last_tick: Instant,
+    listen_last_save: Instant,
+    home_data: Option<HomeData>,
+    home_dirty: bool,
+    home_analysis_dirty: bool,
+    home_last_build: Instant,
+
     // UI state
     active_view: ActiveView,
     now_playing_expanded: bool,
@@ -189,6 +209,13 @@ impl MusicPlayerApp {
             }
         });
 
+        // Background audio analysis worker (feeds the Home recommendation engine)
+        let (analysis_tx, analysis_job_rx) = mpsc::channel::<AnalysisJob>();
+        let analysis_rx = recommend::spawn_analysis_worker(analysis_job_rx);
+        let analysis = AnalysisStore::load();
+        let history = ListeningHistory::load();
+        let now = Instant::now();
+
         Self {
             hwnd,
             config,
@@ -238,7 +265,20 @@ impl MusicPlayerApp {
             scan_progress: (0, 0),
             library_load_rx,
             pending_startup_scan,
-            active_view: ActiveView::AllSongs,
+            analysis,
+            history,
+            analysis_tx,
+            analysis_rx,
+            analysis_scheduled: HashSet::new(),
+            analysis_last_save: now,
+            listen_session: ListenSession::default(),
+            listen_last_tick: now,
+            listen_last_save: now,
+            home_data: None,
+            home_dirty: true,
+            home_analysis_dirty: false,
+            home_last_build: now,
+            active_view: ActiveView::Home,
             now_playing_expanded: false,
             always_on_top: false,
             mini_lyrics_mode: false,
@@ -292,6 +332,7 @@ impl MusicPlayerApp {
         }
         self.config.save();
         sync_favorites_wpl(&self.config.liked_paths);
+        self.home_dirty = true;
         if self.active_view == ActiveView::Likes {
             self.rebuild_filter();
         }
@@ -308,6 +349,7 @@ impl MusicPlayerApp {
             return;
         }
         pl.tracks.push(track_path.to_path_buf());
+        self.home_dirty = true;
         match save_playlist(pl, lang) {
             Ok(()) => self.show_toast(tr(lang, "pl_added").replace("{name}", &name)),
             Err(e) => self.show_toast(e),
@@ -320,6 +362,7 @@ impl MusicPlayerApp {
             return;
         };
         pl.tracks.retain(|p| !paths_equal(p, track_path));
+        self.home_dirty = true;
         let name = pl.name.clone();
         match save_playlist(pl, lang) {
             Ok(()) => {
@@ -354,6 +397,7 @@ impl MusicPlayerApp {
                         }
                     }
                     self.playlists = load_all_playlists();
+                    self.home_dirty = true;
                     if let Some(idx) = self.playlists.iter().position(|p| paths_equal(&p.path, &pl.path)) {
                         self.active_view = ActiveView::Playlist(idx);
                         self.rebuild_filter();
@@ -418,6 +462,8 @@ impl MusicPlayerApp {
             self.playing_track_idx = None;
             self.sort_tracks();
             save_library_cache_async(self.tracks.clone());
+            self.home_dirty = true;
+            self.schedule_analysis();
             self.status_notice = self
                 .tr("status_library_ready")
                 .replace("{count}", &self.tracks.len().to_string());
@@ -474,7 +520,223 @@ impl MusicPlayerApp {
         }
         if batch_added {
             self.rebuild_filter();
+            self.home_dirty = true;
+            self.schedule_analysis();
         }
+    }
+
+    /// Queue audio analysis for tracks without a valid cache entry, prioritizing
+    /// liked and frequently/recently played songs so taste converges quickly.
+    fn schedule_analysis(&mut self) {
+        let mut order: Vec<(u8, std::cmp::Reverse<u64>, usize)> = self
+            .tracks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let key = recommend::path_key(&t.path);
+                let liked = self.config.liked_paths.iter().any(|p| paths_equal(p, &t.path));
+                let last = self
+                    .history
+                    .tracks
+                    .get(&key)
+                    .map(|s| s.last_played_unix)
+                    .unwrap_or(0);
+                let prio = if liked {
+                    0
+                } else if last > 0 {
+                    1
+                } else {
+                    2
+                };
+                (prio, std::cmp::Reverse(last), i)
+            })
+            .collect();
+        order.sort_unstable();
+
+        for (_, _, i) in order {
+            let track = &self.tracks[i];
+            let key = recommend::path_key(&track.path);
+            if self.analysis.valid_for(track).is_some()
+                || self.analysis_scheduled.contains(&key)
+            {
+                continue;
+            }
+            self.analysis_scheduled.insert(key);
+            let _ = self.analysis_tx.send(AnalysisJob {
+                path: track.path.clone(),
+                modified_secs: track.modified_secs,
+                file_size_bytes: track.file_size_bytes,
+                genre: track.genre.clone(),
+                duration_secs: track.duration_secs,
+            });
+        }
+    }
+
+    fn poll_analysis(&mut self, ctx: &egui::Context) {
+        let mut updated = false;
+        while let Ok(out) = self.analysis_rx.try_recv() {
+            self.analysis.insert(out.key, out.analysis);
+            updated = true;
+        }
+        if self.analysis.dirty && self.analysis_last_save.elapsed() >= Duration::from_secs(3) {
+            self.analysis.save_if_dirty();
+            self.analysis_last_save = Instant::now();
+        }
+        if updated {
+            self.home_analysis_dirty = true;
+            ctx.request_repaint();
+        }
+    }
+
+    /// Accumulate listening time, credit plays after enough listening and track skips.
+    fn tick_listening(&mut self) {
+        let now = Instant::now();
+        let now_unix = recommend::now_unix();
+        let cur_key = match self.audio.state() {
+            PlaybackState::Stopped => None,
+            _ => self
+                .playing_track_idx
+                .and_then(|i| self.tracks.get(i))
+                .map(|t| recommend::path_key(&t.path)),
+        };
+
+        if self.listen_session.key != cur_key {
+            self.finalize_listen_session();
+            if let Some(key) = cur_key {
+                let stat = self.history.tracks.entry(key.clone()).or_default();
+                stat.last_played_unix = now_unix;
+                self.history.dirty = true;
+                self.home_dirty = true;
+                self.listen_session = ListenSession {
+                    key: Some(key),
+                    secs: 0.0,
+                    counted: false,
+                };
+            }
+        }
+
+        let delta = (now - self.listen_last_tick).as_secs_f64().min(1.0);
+        self.listen_last_tick = now;
+        if let Some(key) = self.listen_session.key.clone() {
+            if self.audio.state() == PlaybackState::Playing {
+                self.listen_session.secs += delta;
+                self.history.total_listened_secs += delta;
+                if let Some(stat) = self.history.tracks.get_mut(&key) {
+                    stat.listened_secs += delta;
+                }
+                self.history.dirty = true;
+                if !self.listen_session.counted {
+                    let dur = self.current_total_secs();
+                    let threshold = if dur > 0.0 {
+                        (dur * 0.5).clamp(10.0, 30.0)
+                    } else {
+                        30.0
+                    };
+                    if self.listen_session.secs >= threshold {
+                        self.listen_session.counted = true;
+                        self.history.total_plays += 1;
+                        if let Some(stat) = self.history.tracks.get_mut(&key) {
+                            stat.plays += 1;
+                        }
+                        self.home_dirty = true;
+                    }
+                }
+            }
+        }
+
+        if self.history.dirty && (now - self.listen_last_save).as_secs_f64() >= 30.0 {
+            self.history.save_if_dirty();
+            self.listen_last_save = now;
+        }
+    }
+
+    fn finalize_listen_session(&mut self) {
+        if let Some(key) = self.listen_session.key.take() {
+            if !self.listen_session.counted && self.listen_session.secs < 5.0 {
+                let dur = self.current_total_secs();
+                if dur <= 0.0 || dur > 60.0 {
+                    if let Some(stat) = self.history.tracks.get_mut(&key) {
+                        stat.skipped += 1;
+                    }
+                    self.history.dirty = true;
+                    self.home_dirty = true;
+                }
+            }
+        }
+        self.listen_session.secs = 0.0;
+        self.listen_session.counted = false;
+        self.history.save_if_dirty();
+    }
+
+    fn ensure_home_data(&mut self, ctx: &egui::Context) {
+        const THROTTLE: Duration = Duration::from_millis(400);
+        if !self.home_dirty && self.home_data.is_some() {
+            if !self.home_analysis_dirty {
+                return;
+            }
+            let elapsed = self.home_last_build.elapsed();
+            if elapsed < THROTTLE {
+                ctx.request_repaint_after(THROTTLE - elapsed);
+                return;
+            }
+        }
+        let data = recommend::build_home_data(
+            &self.tracks,
+            &self.playlists,
+            &self.analysis,
+            &self.history,
+            &self.config.liked_paths,
+            24,
+            recommend::now_unix(),
+        );
+        self.home_data = Some(data);
+        self.home_dirty = false;
+        self.home_analysis_dirty = false;
+        self.home_last_build = Instant::now();
+    }
+
+    fn fmt_listen_secs(&self, secs: f64) -> String {
+        let s = secs.round() as u64;
+        if s >= 3600 {
+            self.tr("home_hour_min")
+                .replace("{h}", &(s / 3600).to_string())
+                .replace("{m}", &((s % 3600) / 60).to_string())
+        } else if s >= 60 {
+            self.tr("home_min").replace("{m}", &(s / 60).to_string())
+        } else {
+            self.tr("home_sec").replace("{s}", &s.to_string())
+        }
+    }
+
+    fn reason_text(&self, reason: &RecReason) -> String {
+        match reason {
+            RecReason::Liked => self.tr("reason_liked").to_string(),
+            RecReason::Artist(name) => self.tr("reason_artist").replace("{name}", name),
+            RecReason::Genre(name) => self.tr("reason_genre").replace("{name}", name),
+            RecReason::Mood(m) => self
+                .tr("reason_mood")
+                .replace("{name}", self.tr(recommend::mood_label_key(m))),
+            RecReason::Similar => self.tr("reason_similar").to_string(),
+            RecReason::New => self.tr("reason_new").to_string(),
+        }
+    }
+
+    fn play_queued(&mut self, indices: Vec<usize>, pos: usize) {
+        if let Some(&idx) = indices.get(pos).or_else(|| indices.first()) {
+            self.filtered_indices = indices;
+            self.play_track_index(idx);
+        }
+    }
+
+    fn play_mood_mix(&mut self, mood: &str) {
+        let indices: Vec<usize> = self
+            .tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| recommend::track_mood(t, &self.analysis) == mood)
+            .map(|(i, _)| i)
+            .collect();
+        self.play_queued(indices, 0);
     }
 
     fn get_or_request_thumb(&mut self, path: &Path) -> Option<TextureHandle> {
@@ -563,6 +825,8 @@ impl MusicPlayerApp {
                 let track = Track::from_path(&file);
                 self.tracks.push(track);
                 self.rebuild_filter();
+                self.home_dirty = true;
+                self.schedule_analysis();
                 self.tracks.len() - 1
             };
             self.play_track_index(idx);
@@ -1383,6 +1647,22 @@ impl MusicPlayerApp {
             .show(&mut nav_ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 3.0);
 
+                ui.add_space(2.0);
+                if ui_kit::sidebar_nav_item(
+                    ui,
+                    theme,
+                    Icon::Home,
+                    self.tr("nav_home"),
+                    None,
+                    self.active_view == ActiveView::Home,
+                )
+                .clicked()
+                {
+                    self.active_view = ActiveView::Home;
+                    self.rebuild_filter();
+                }
+                ui.add_space(8.0);
+
                 ui.horizontal(|ui| {
                     ui.add_space(10.0);
                     ui.label(
@@ -1650,6 +1930,9 @@ impl MusicPlayerApp {
         content_ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
 
         match self.active_view.clone() {
+            ActiveView::Home => {
+                self.draw_home_view(&mut content_ui);
+            }
             ActiveView::AllSongs => {
                 self.draw_collection_songs(&mut content_ui, self.tr("nav_all"), None, None);
             }
@@ -1677,6 +1960,778 @@ impl MusicPlayerApp {
             }
             ActiveView::Directories => self.draw_directories_view(&mut content_ui),
             ActiveView::Metadata => self.draw_metadata_view(&mut content_ui),
+        }
+    }
+
+    fn draw_home_view(&mut self, ui: &mut Ui) {
+        let theme = self.theme;
+        self.ensure_home_data(ui.ctx());
+        let Some(home) = self.home_data.clone() else {
+            return;
+        };
+
+        if self.tracks.is_empty() {
+            ui.vertical_centered(|ui| {
+                ui.add_space(70.0);
+                ui.label(
+                    egui::RichText::new(self.tr("home_empty"))
+                        .size(13.0)
+                        .color(theme.text_muted),
+                );
+            });
+            return;
+        }
+
+        fn heading(ui: &mut Ui, theme: Theme, title: &str) {
+            ui.label(
+                egui::RichText::new(title)
+                    .size(15.0)
+                    .strong()
+                    .color(theme.text_primary),
+            );
+        }
+
+        struct BarRow {
+            label: String,
+            fraction: f32,
+            detail: String,
+        }
+
+        fn bar_card(
+            ui: &mut Ui,
+            theme: Theme,
+            width: f32,
+            title: &str,
+            rows: &[BarRow],
+            empty_msg: &str,
+        ) {
+            let inner_w = (width - 24.0).max(80.0);
+            egui::Frame::NONE
+                .fill(theme.bg_elevated)
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(egui::Margin::same(12))
+                .show(ui, |ui| {
+                    ui.set_width(inner_w);
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                    ui.label(
+                        egui::RichText::new(title)
+                            .size(12.5)
+                            .strong()
+                            .color(theme.text_primary),
+                    );
+                    if rows.is_empty() {
+                        ui.label(
+                            egui::RichText::new(empty_msg)
+                                .size(11.0)
+                                .color(theme.text_muted),
+                        );
+                        return;
+                    }
+                    for row in rows {
+                        ui.horizontal(|ui| {
+                            ui.add_sized(
+                                [inner_w * 0.62, 16.0],
+                                egui::Label::new(
+                                    egui::RichText::new(&row.label)
+                                        .size(11.0)
+                                        .color(theme.text_primary),
+                                )
+                                .truncate(),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    egui::RichText::new(&row.detail)
+                                        .size(10.0)
+                                        .color(theme.text_muted),
+                                );
+                            });
+                        });
+                        ui_kit::progress_bar(ui, theme, row.fraction, inner_w);
+                    }
+                });
+        }
+
+        fn cover_card(
+            ui: &mut Ui,
+            theme: Theme,
+            tex: Option<&TextureHandle>,
+            card_w: f32,
+            title: &str,
+            sub: &str,
+            fallback: Icon,
+        ) -> egui::Response {
+            let pad = 8.0;
+            let art_sz = (card_w - pad * 2.0).max(40.0);
+            let card_h = pad + art_sz + 8.0 + 18.0 + 17.0 + pad;
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
+            if ui.is_rect_visible(rect) {
+                let hovered = resp.hovered();
+                if hovered {
+                    ui.painter()
+                        .rect_filled(rect, CornerRadius::same(10), theme.bg_elevated);
+                }
+                let art_rect = Rect::from_min_size(
+                    Pos2::new(rect.left() + pad, rect.top() + pad),
+                    Vec2::splat(art_sz),
+                );
+                ui_kit::paint_rounded_art(ui, art_rect, theme, tex, 8, fallback);
+                if hovered {
+                    ui.painter()
+                        .circle_filled(art_rect.center(), 19.0, theme.accent);
+                    ui_kit::paint_icon(
+                        ui.painter(),
+                        art_rect.center(),
+                        15.0,
+                        Icon::Play,
+                        Color32::WHITE,
+                    );
+                }
+                let title_rect = Rect::from_min_max(
+                    Pos2::new(art_rect.left(), art_rect.bottom() + 7.0),
+                    Pos2::new(art_rect.right(), art_rect.bottom() + 25.0),
+                );
+                ui.painter().with_clip_rect(title_rect).text(
+                    title_rect.left_center(),
+                    Align2::LEFT_CENTER,
+                    title,
+                    FontId::proportional(12.5),
+                    theme.text_primary,
+                );
+                let sub_rect = Rect::from_min_max(
+                    Pos2::new(art_rect.left(), art_rect.bottom() + 24.0),
+                    Pos2::new(art_rect.right(), art_rect.bottom() + 41.0),
+                );
+                ui.painter().with_clip_rect(sub_rect).text(
+                    sub_rect.left_center(),
+                    Align2::LEFT_CENTER,
+                    sub,
+                    FontId::proportional(10.5),
+                    theme.text_secondary,
+                );
+            }
+            resp
+        }
+
+        fn mood_card(
+            ui: &mut Ui,
+            theme: Theme,
+            title: &str,
+            sub: &str,
+            color: Color32,
+        ) -> egui::Response {
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(168.0, 86.0), Sense::click());
+            if ui.is_rect_visible(rect) {
+                let painter = ui.painter();
+                let bg = Color32::from_rgb(
+                    (theme.bg_elevated.r() as f32 * 0.78 + color.r() as f32 * 0.22) as u8,
+                    (theme.bg_elevated.g() as f32 * 0.78 + color.g() as f32 * 0.22) as u8,
+                    (theme.bg_elevated.b() as f32 * 0.78 + color.b() as f32 * 0.22) as u8,
+                );
+                painter.rect_filled(
+                    rect,
+                    CornerRadius::same(10),
+                    if resp.hovered() { theme.bg_elevated } else { bg },
+                );
+                let icon_c = Pos2::new(rect.left() + 26.0, rect.center().y);
+                painter.circle_filled(icon_c, 13.0, color);
+                ui_kit::paint_icon(painter, icon_c, 13.0, Icon::MusicNote, Color32::WHITE);
+                let text_x = rect.left() + 48.0;
+                let tr = Rect::from_min_max(
+                    Pos2::new(text_x, rect.top() + 20.0),
+                    Pos2::new(rect.right() - 8.0, rect.top() + 44.0),
+                );
+                painter.with_clip_rect(tr).text(
+                    Pos2::new(tr.left(), tr.center().y),
+                    Align2::LEFT_CENTER,
+                    title,
+                    FontId::proportional(13.0),
+                    theme.text_primary,
+                );
+                let sr = Rect::from_min_max(
+                    Pos2::new(text_x, rect.top() + 44.0),
+                    Pos2::new(rect.right() - 8.0, rect.top() + 62.0),
+                );
+                painter.with_clip_rect(sr).text(
+                    Pos2::new(sr.left(), sr.center().y),
+                    Align2::LEFT_CENTER,
+                    sub,
+                    FontId::proportional(10.5),
+                    theme.text_secondary,
+                );
+                if resp.hovered() {
+                    let pc = Pos2::new(rect.right() - 20.0, rect.bottom() - 18.0);
+                    painter.circle_filled(pc, 11.0, theme.accent);
+                    ui_kit::paint_icon(painter, pc, 10.0, Icon::Play, Color32::WHITE);
+                }
+            }
+            resp
+        }
+
+        let mut rec_pos_req: Option<usize> = None;
+        let mut play_all_req = false;
+        let mut mood_req: Option<String> = None;
+        let mut recent_pos_req: Option<usize> = None;
+        let mut open_playlist: Option<usize> = None;
+        let mut request_new_playlist = false;
+        let audio_playing = self.audio.state() == PlaybackState::Playing;
+        let now_time = ui.ctx().input(|i| i.time);
+
+        let artist_rows: Vec<BarRow> = home
+            .top_artists
+            .iter()
+            .map(|e| BarRow {
+                label: e.label.clone(),
+                fraction: e.fraction,
+                detail: self.fmt_listen_secs(e.seconds),
+            })
+            .collect();
+        let genre_rows: Vec<BarRow> = home
+            .top_genres
+            .iter()
+            .map(|e| BarRow {
+                label: e.label.clone(),
+                fraction: e.fraction,
+                detail: self.fmt_listen_secs(e.seconds),
+            })
+            .collect();
+        let mood_rows: Vec<BarRow> = home
+            .moods
+            .iter()
+            .map(|e| BarRow {
+                label: self.tr(recommend::mood_label_key(&e.label)).to_string(),
+                fraction: e.fraction,
+                detail: self
+                    .tr("home_tracks_count")
+                    .replace("{count}", &e.count.to_string()),
+            })
+            .collect();
+        let feat_rows: Vec<BarRow> = vec![
+            BarRow {
+                label: self.tr("feat_energy").to_string(),
+                fraction: home.centroid.energy,
+                detail: format!("{}%", (home.centroid.energy * 100.0).round() as i32),
+            },
+            BarRow {
+                label: self.tr("feat_valence").to_string(),
+                fraction: home.centroid.valence,
+                detail: format!("{}%", (home.centroid.valence * 100.0).round() as i32),
+            },
+            BarRow {
+                label: self.tr("feat_brightness").to_string(),
+                fraction: home.centroid.brightness,
+                detail: format!("{}%", (home.centroid.brightness * 100.0).round() as i32),
+            },
+            BarRow {
+                label: self.tr("feat_dance").to_string(),
+                fraction: home.centroid.danceability,
+                detail: format!("{}%", (home.centroid.danceability * 100.0).round() as i32),
+            },
+            BarRow {
+                label: self.tr("feat_acoustic").to_string(),
+                fraction: home.centroid.acousticness,
+                detail: format!("{}%", (home.centroid.acousticness * 100.0).round() as i32),
+            },
+            BarRow {
+                label: self.tr("feat_bpm").to_string(),
+                fraction: home.centroid.bpm_norm(),
+                detail: self
+                    .tr("time_bpm")
+                    .replace("{bpm}", &format!("{:.0}", home.centroid.bpm)),
+            },
+        ];
+
+        struct RecRow {
+            idx: usize,
+            title: String,
+            artist: String,
+            path: PathBuf,
+            dur: String,
+            mood: String,
+            reason: String,
+        }
+        let rec_rows: Vec<RecRow> = home
+            .recs
+            .iter()
+            .take(12)
+            .filter_map(|rec| {
+                let t = self.tracks.get(rec.track_idx)?;
+                Some(RecRow {
+                    idx: rec.track_idx,
+                    title: t.title.clone(),
+                    artist: if t.artist.trim().is_empty() {
+                        self.tr("unknown_artist").to_string()
+                    } else {
+                        t.artist.trim().to_string()
+                    },
+                    path: t.path.clone(),
+                    dur: t.display_duration(),
+                    mood: self
+                        .tr(recommend::mood_label_key(&rec.mood))
+                        .to_string(),
+                    reason: self.reason_text(&rec.reason),
+                })
+            })
+            .collect();
+
+        ScrollArea::vertical()
+            .id_salt("home_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 12.0);
+
+                // Header
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        ui.label(
+                            egui::RichText::new(self.tr("nav_home"))
+                                .size(22.0)
+                                .strong()
+                                .color(theme.text_primary),
+                        );
+                        ui.label(
+                            egui::RichText::new(self.tr("home_subtitle"))
+                                .size(12.0)
+                                .color(theme.text_secondary),
+                        );
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if !home.recs.is_empty() {
+                            if ui_kit::button(
+                                ui,
+                                theme,
+                                self.tr("home_play_all"),
+                                Some(Icon::Play),
+                                ButtonVariant::Primary,
+                                32.0,
+                            )
+                            .clicked()
+                            {
+                                play_all_req = true;
+                            }
+                        }
+                    });
+                });
+
+                if home.analyzed < home.total {
+                    let frac = home.analyzed as f32 / home.total.max(1) as f32;
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(
+                                self.tr("home_analyzing")
+                                    .replace("{done}", &home.analyzed.to_string())
+                                    .replace("{total}", &home.total.to_string()),
+                            )
+                            .size(11.0)
+                            .color(theme.text_secondary),
+                        );
+                        ui_kit::progress_bar(
+                            ui,
+                            theme,
+                            frac,
+                            (ui.available_width() - 10.0).max(50.0),
+                        );
+                    });
+                }
+                if !home.has_signal {
+                    ui.label(
+                        egui::RichText::new(self.tr("home_need_signal"))
+                            .size(11.5)
+                            .color(theme.accent_text),
+                    );
+                }
+
+                // Quick picks
+                if !home.recs.is_empty() {
+                    heading(ui, theme, self.tr("home_quick_picks"));
+                    let picks: Vec<(usize, String, String, PathBuf)> = home
+                        .recs
+                        .iter()
+                        .take(5)
+                        .filter_map(|r| {
+                            let t = self.tracks.get(r.track_idx)?;
+                            Some((
+                                r.track_idx,
+                                t.title.clone(),
+                                t.artist.clone(),
+                                t.path.clone(),
+                            ))
+                        })
+                        .collect();
+                    ScrollArea::horizontal()
+                        .id_salt("home_quick_scroll")
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 12.0;
+                                for (pos, (_idx, title, artist, path)) in picks.iter().enumerate() {
+                                    let tex = self.get_or_request_thumb(path);
+                                    let artist_lbl = if artist.trim().is_empty() {
+                                        self.tr("unknown_artist")
+                                    } else {
+                                        artist.trim()
+                                    };
+                                    if cover_card(
+                                        ui,
+                                        theme,
+                                        tex.as_ref(),
+                                        150.0,
+                                        title,
+                                        artist_lbl,
+                                        Icon::MusicNote,
+                                    )
+                                    .clicked()
+                                    {
+                                        rec_pos_req = Some(pos);
+                                    }
+                                }
+                            });
+                        });
+                }
+
+                // Playlists
+                heading(ui, theme, self.tr("home_playlists"));
+                ScrollArea::horizontal()
+                    .id_salt("home_playlists_scroll")
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 12.0;
+                            for pl in &home.playlists {
+                                let tex = pl.art.as_ref().and_then(|p| self.get_or_request_thumb(p));
+                                let sub = self
+                                    .tr("pl_count")
+                                    .replace("{count}", &pl.count.to_string());
+                                if cover_card(
+                                    ui,
+                                    theme,
+                                    tex.as_ref(),
+                                    150.0,
+                                    &pl.name,
+                                    &sub,
+                                    Icon::Playlist,
+                                )
+                                .clicked()
+                                {
+                                    open_playlist = Some(pl.idx);
+                                }
+                            }
+                            let pl_card_h = 8.0 + 134.0 + 8.0 + 18.0 + 17.0 + 8.0;
+                            let (rect, resp) =
+                                ui.allocate_exact_size(Vec2::new(150.0, pl_card_h), Sense::click());
+                            if ui.is_rect_visible(rect) {
+                                let painter = ui.painter();
+                                let bg = if resp.hovered() {
+                                    theme.bg_elevated
+                                } else {
+                                    theme.bg_surface
+                                };
+                                painter.rect_filled(rect, CornerRadius::same(10), bg);
+                                let c = rect.center() - Vec2::new(0.0, 16.0);
+                                painter.circle_stroke(c, 20.0, Stroke::new(1.5_f32, theme.text_muted));
+                                ui_kit::paint_icon(painter, c, 16.0, Icon::Plus, theme.text_muted);
+                                painter.text(
+                                    rect.center() + Vec2::new(0.0, 24.0),
+                                    Align2::CENTER_CENTER,
+                                    self.tr("tip_pl_new"),
+                                    FontId::proportional(11.0),
+                                    theme.text_secondary,
+                                );
+                            }
+                            if resp.clicked() {
+                                request_new_playlist = true;
+                            }
+                        });
+                    });
+
+                // Recently played
+                if !home.recent.is_empty() {
+                    heading(ui, theme, self.tr("home_recent"));
+                    let recent_cards: Vec<(usize, String, String, PathBuf)> = home
+                        .recent
+                        .iter()
+                        .filter_map(|&idx| {
+                            let t = self.tracks.get(idx)?;
+                            Some((idx, t.title.clone(), t.artist.clone(), t.path.clone()))
+                        })
+                        .collect();
+                    ScrollArea::horizontal()
+                        .id_salt("home_recent_scroll")
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 12.0;
+                                for (pos, (_idx, title, artist, path)) in recent_cards.iter().enumerate() {
+                                    let tex = self.get_or_request_thumb(path);
+                                    let artist_lbl = if artist.trim().is_empty() {
+                                        self.tr("unknown_artist")
+                                    } else {
+                                        artist.trim()
+                                    };
+                                    if cover_card(
+                                        ui,
+                                        theme,
+                                        tex.as_ref(),
+                                        132.0,
+                                        title,
+                                        artist_lbl,
+                                        Icon::MusicNote,
+                                    )
+                                    .clicked()
+                                    {
+                                        recent_pos_req = Some(pos);
+                                    }
+                                }
+                            });
+                        });
+                }
+
+                // Mood mixes
+                if !home.mood_top.is_empty() {
+                    heading(ui, theme, self.tr("home_moods"));
+                    ScrollArea::horizontal()
+                        .id_salt("home_moods_scroll")
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 10.0;
+                                for (mood, _idx, count) in &home.mood_top {
+                                    let color = match mood.as_str() {
+                                        "energetic" => theme.accent,
+                                        "happy" => theme.green,
+                                        "chill" => Color32::from_rgb(56, 189, 248),
+                                        "melancholic" => Color32::from_rgb(139, 92, 246),
+                                        "intense" => Color32::from_rgb(249, 115, 22),
+                                        _ => Color32::from_rgb(20, 184, 166),
+                                    };
+                                    let sub = self
+                                        .tr("home_tracks_count")
+                                        .replace("{count}", &count.to_string());
+                                    if mood_card(
+                                        ui,
+                                        theme,
+                                        self.tr(recommend::mood_label_key(mood)),
+                                        &sub,
+                                        color,
+                                    )
+                                    .clicked()
+                                    {
+                                        mood_req = Some(mood.clone());
+                                    }
+                                }
+                            });
+                        });
+                }
+
+                // Detailed recommendations list
+                if !rec_rows.is_empty() {
+                    heading(ui, theme, self.tr("home_recs"));
+                    for (row_i, row) in rec_rows.iter().enumerate() {
+                        let row_h = 48.0;
+                        let (rect, resp) =
+                            ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::click());
+                        let hovered = resp.hovered();
+                        let is_playing = self.playing_track_idx == Some(row.idx);
+                        let selected = self.selected_track_idx == Some(row.idx);
+                        if ui.is_rect_visible(rect) {
+                            let tex = self.get_or_request_thumb(&row.path);
+                            let painter = ui.painter();
+                            if is_playing || selected {
+                                painter.rect_filled(rect, CornerRadius::same(8), theme.row_selected);
+                            } else if hovered {
+                                painter.rect_filled(rect, CornerRadius::same(8), theme.hover_fill);
+                            }
+                            let cy = rect.center().y;
+                            let lead = Pos2::new(rect.left() + 18.0, cy);
+                            if is_playing && audio_playing {
+                                ui_kit::paint_mini_equalizer(painter, lead, theme.accent_text, now_time);
+                            } else if hovered {
+                                ui_kit::paint_icon(painter, lead, 13.0, Icon::Play, theme.text_primary);
+                            } else {
+                                painter.text(
+                                    lead,
+                                    Align2::CENTER_CENTER,
+                                    (row_i + 1).to_string(),
+                                    FontId::monospace(11.0),
+                                    theme.text_muted,
+                                );
+                            }
+                            let art_rect =
+                                Rect::from_center_size(Pos2::new(rect.left() + 48.0, cy), Vec2::splat(34.0));
+                            ui_kit::paint_rounded_art(
+                                ui,
+                                art_rect,
+                                theme,
+                                tex.as_ref(),
+                                6,
+                                Icon::MusicNote,
+                            );
+
+                            let right_pad = 8.0;
+                            let dur_w = 46.0;
+                            let dur_x = rect.right() - right_pad - dur_w * 0.5;
+                            painter.text(
+                                Pos2::new(rect.right() - right_pad, cy),
+                                Align2::RIGHT_CENTER,
+                                &row.dur,
+                                FontId::monospace(11.0),
+                                theme.text_muted,
+                            );
+                            let reason_font = FontId::proportional(10.0);
+                            let reason_w = ui.fonts(|f| {
+                                f.layout_no_wrap(row.reason.clone(), reason_font.clone(), theme.accent_text)
+                                    .size()
+                                    .x
+                            }) + 14.0;
+                            let reason_rect = Rect::from_center_size(
+                                Pos2::new(dur_x - dur_w * 0.5 - 6.0 - reason_w * 0.5, cy),
+                                Vec2::new(reason_w, 20.0),
+                            );
+                            painter.rect_filled(reason_rect, CornerRadius::same(5), theme.accent_tint);
+                            painter.text(
+                                reason_rect.center(),
+                                Align2::CENTER_CENTER,
+                                &row.reason,
+                                reason_font,
+                                theme.accent_text,
+                            );
+                            let mood_font = FontId::proportional(10.0);
+                            let mood_w = ui.fonts(|f| {
+                                f.layout_no_wrap(row.mood.clone(), mood_font.clone(), theme.text_secondary)
+                                    .size()
+                                    .x
+                            }) + 14.0;
+                            let mood_rect = Rect::from_center_size(
+                                Pos2::new(reason_rect.left() - 6.0 - mood_w * 0.5, cy),
+                                Vec2::new(mood_w, 20.0),
+                            );
+                            painter.rect_filled(mood_rect, CornerRadius::same(5), theme.hover_fill);
+                            painter.text(
+                                mood_rect.center(),
+                                Align2::CENTER_CENTER,
+                                &row.mood,
+                                mood_font,
+                                theme.text_secondary,
+                            );
+
+                            let text_left = rect.left() + 72.0;
+                            let text_right = (mood_rect.left() - 8.0).max(text_left + 40.0);
+                            let text_clip = Rect::from_min_max(
+                                Pos2::new(text_left, rect.top() + 4.0),
+                                Pos2::new(text_right, rect.bottom() - 4.0),
+                            );
+                            let clipped = painter.with_clip_rect(text_clip);
+                            clipped.text(
+                                Pos2::new(text_left, cy - 8.0),
+                                Align2::LEFT_CENTER,
+                                &row.title,
+                                FontId::proportional(13.0),
+                                if is_playing {
+                                    theme.accent_text
+                                } else {
+                                    theme.text_primary
+                                },
+                            );
+                            clipped.text(
+                                Pos2::new(text_left, cy + 9.0),
+                                Align2::LEFT_CENTER,
+                                &row.artist,
+                                FontId::proportional(11.0),
+                                theme.text_secondary,
+                            );
+                        }
+                        if resp.clicked() {
+                            rec_pos_req = Some(row_i);
+                        }
+                    }
+                }
+
+                // Taste profile stats
+                heading(ui, theme, self.tr("home_stats"));
+                let tiles: [(String, String); 4] = [
+                    (
+                        self.tr("home_listen_time").to_string(),
+                        self.fmt_listen_secs(home.listened_secs),
+                    ),
+                    (self.tr("home_plays").to_string(), home.plays.to_string()),
+                    (
+                        self.tr("home_artists").to_string(),
+                        home.artist_count.to_string(),
+                    ),
+                    (
+                        self.tr("home_analyzed").to_string(),
+                        format!("{}/{}", home.analyzed, home.total),
+                    ),
+                ];
+                let avail_w = ui.available_width();
+                let gap = 10.0;
+                let tile_w = ((avail_w - gap * 3.0) / 4.0).max(80.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for (label, value) in &tiles {
+                        let (rect, _) = ui.allocate_exact_size(Vec2::new(tile_w, 62.0), Sense::hover());
+                        if ui.is_rect_visible(rect) {
+                            let p = ui.painter();
+                            p.rect_filled(rect, CornerRadius::same(10), theme.bg_elevated);
+                            let clip = rect.shrink(10.0);
+                            p.with_clip_rect(clip).text(
+                                Pos2::new(rect.left() + 12.0, rect.top() + 15.0),
+                                Align2::LEFT_CENTER,
+                                label,
+                                FontId::proportional(10.5),
+                                theme.text_secondary,
+                            );
+                            p.with_clip_rect(clip).text(
+                                Pos2::new(rect.left() + 12.0, rect.top() + 39.0),
+                                Align2::LEFT_CENTER,
+                                value,
+                                FontId::proportional(19.0),
+                                theme.text_primary,
+                            );
+                        }
+                    }
+                });
+
+                let empty = self.tr("home_no_data");
+                let col_w = (avail_w - gap) * 0.5;
+                if avail_w >= 470.0 && col_w >= 160.0 {
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 10.0;
+                            bar_card(ui, theme, col_w, self.tr("home_top_artists"), &artist_rows, empty);
+                            bar_card(ui, theme, col_w, self.tr("home_audio_taste"), &feat_rows, empty);
+                        });
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 10.0;
+                            bar_card(ui, theme, col_w, self.tr("home_top_genres"), &genre_rows, empty);
+                            bar_card(ui, theme, col_w, self.tr("home_mood_dist"), &mood_rows, empty);
+                        });
+                    });
+                } else {
+                    bar_card(ui, theme, avail_w, self.tr("home_top_artists"), &artist_rows, empty);
+                    bar_card(ui, theme, avail_w, self.tr("home_top_genres"), &genre_rows, empty);
+                    bar_card(ui, theme, avail_w, self.tr("home_mood_dist"), &mood_rows, empty);
+                    bar_card(ui, theme, avail_w, self.tr("home_audio_taste"), &feat_rows, empty);
+                }
+                ui.add_space(4.0);
+            });
+
+        if let Some(pos) = rec_pos_req.or(if play_all_req { Some(0) } else { None }) {
+            let queue: Vec<usize> = home.recs.iter().map(|r| r.track_idx).collect();
+            self.play_queued(queue, pos);
+        } else if let Some(mood) = mood_req {
+            self.play_mood_mix(&mood);
+        } else if let Some(pos) = recent_pos_req {
+            self.play_queued(home.recent.clone(), pos);
+        }
+        if let Some(pi) = open_playlist {
+            self.active_view = ActiveView::Playlist(pi);
+            self.rebuild_filter();
+        }
+        if request_new_playlist {
+            self.new_playlist_name.clear();
+            self.show_new_playlist_modal = true;
         }
     }
 
@@ -1748,6 +2803,7 @@ impl MusicPlayerApp {
                             match delete_playlist_file(&pl.path, self.lang()) {
                                 Ok(()) => {
                                     self.playlists.remove(pl_i);
+                                    self.home_dirty = true;
                                     self.active_view = ActiveView::AllSongs;
                                     self.rebuild_filter();
                                     self.show_toast(self.tr("toast_pl_deleted").replace("{name}", &pl.name));
@@ -2411,6 +3467,7 @@ impl MusicPlayerApp {
         let mut like_toggle_path: Option<PathBuf> = None;
         let mut add_to_pl: Option<(usize, PathBuf)> = None;
         let mut remove_from_pl: Option<(usize, PathBuf)> = None;
+        let mut reveal_path: Option<PathBuf> = None;
         let is_audio_playing = self.audio.state() == PlaybackState::Playing;
         let now_time = ui.ctx().input(|i| i.time);
 
@@ -2647,6 +3704,10 @@ impl MusicPlayerApp {
                             inspect_requested = Some((track_idx, true));
                             ui.close_menu();
                         }
+                        if ui.button(self.tr("menu_reveal_in_explorer")).clicked() {
+                            reveal_path = Some(t_path.clone());
+                            ui.close_menu();
+                        }
                     });
                 }
             });
@@ -2665,6 +3726,11 @@ impl MusicPlayerApp {
         }
         if let Some((idx, edit)) = inspect_requested {
             self.open_metadata_for_track(idx, edit);
+        }
+        if let Some(p) = reveal_path {
+            let _ = std::process::Command::new("explorer")
+                .args(["/select,", p.display().to_string().as_str()])
+                .spawn();
         }
     }
 
@@ -3038,6 +4104,8 @@ impl MusicPlayerApp {
                 self.art_cache.remove(path);
                 self.rebuild_filter();
                 save_library_cache_async(self.tracks.clone());
+                self.home_dirty = true;
+                self.schedule_analysis();
 
                 if editing_playing && prev_state != PlaybackState::Stopped {
                     if self.audio.play_file(&final_path).is_ok() {
@@ -3891,13 +4959,17 @@ impl MusicPlayerApp {
 
         let inner = bar_rect.shrink2(Vec2::new(14.0, 10.0));
         let left_w = (inner.width() * 0.29).clamp(210.0, 330.0);
-        let right_w = 196.0;
+        // Match the right section width so the center column (transport +
+        // seek) is centered on the bar's true center line.
+        let right_w = left_w;
         let center_w = (inner.width() - left_w - right_w - 24.0).max(240.0);
 
         let left_rect = Rect::from_min_size(inner.min, Vec2::new(left_w, inner.height()));
         let center_rect = Rect::from_min_size(
             Pos2::new(left_rect.right() + 12.0, inner.top()),
-            Vec2::new(center_w, inner.height()),
+            // Taller than inner so the transport row can sit on the bar's
+            // center line while the seek row tucks in below it.
+            Vec2::new(center_w, inner.height() + 20.0),
         );
         let right_rect = Rect::from_min_size(
             Pos2::new(center_rect.right() + 12.0, inner.top()),
@@ -4058,11 +5130,14 @@ impl MusicPlayerApp {
                 .layout(Layout::top_down(Align::Center)),
         );
         center_ui.set_clip_rect(center_rect);
-        center_ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
+        center_ui.spacing_mut().item_spacing = Vec2::new(8.0, 2.0);
         {
+            // Push the transport row down so its icon center line matches the
+            // bar center (same line as the artwork tile and volume controls).
+            center_ui.add_space(12.0);
             center_ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
-                let row_w = 32.0 * 4.0 + 40.0 + 12.0 * 4.0;
+                let row_w = 40.0 * 5.0 + 12.0 * 4.0;
                 let pad_left = ((center_w - row_w) * 0.5).max(0.0);
                 ui.add_space(pad_left);
 
@@ -4072,7 +5147,7 @@ impl MusicPlayerApp {
                     Icon::Shuffle,
                     false,
                     self.config.shuffle,
-                    32.0,
+                    40.0,
                 )
                 .on_hover_text(self.tr("tip_shuffle"))
                 .clicked()
@@ -4081,7 +5156,7 @@ impl MusicPlayerApp {
                     self.config.save();
                 }
 
-                if ui_kit::transport_button(ui, theme, Icon::Prev, false, false, 32.0)
+                if ui_kit::transport_button(ui, theme, Icon::Prev, false, false, 40.0)
                     .on_hover_text(self.tr("tip_prev"))
                     .clicked()
                 {
@@ -4100,7 +5175,7 @@ impl MusicPlayerApp {
                     self.toggle_play_pause_or_start();
                 }
 
-                if ui_kit::transport_button(ui, theme, Icon::Next, false, false, 32.0)
+                if ui_kit::transport_button(ui, theme, Icon::Next, false, false, 40.0)
                     .on_hover_text(self.tr("tip_next"))
                     .clicked()
                 {
@@ -4123,7 +5198,7 @@ impl MusicPlayerApp {
                     rep_icon,
                     false,
                     self.config.repeat_mode != RepeatMode::Off,
-                    32.0,
+                    40.0,
                 )
                 .on_hover_text(rep_tip)
                 .clicked()
@@ -4280,6 +5355,7 @@ impl MusicPlayerApp {
             Ok(pl) => {
                 let name = pl.name.clone();
                 self.playlists = load_all_playlists();
+                self.home_dirty = true;
                 if let Some(idx) = self.playlists.iter().position(|p| paths_equal(&p.path, &pl.path)) {
                     self.active_view = ActiveView::Playlist(idx);
                     self.rebuild_filter();
@@ -4416,6 +5492,8 @@ impl eframe::App for MusicPlayerApp {
         self.poll_scan();
         self.poll_art_thumbs(ctx);
         self.poll_lyrics_fetch();
+        self.poll_analysis(ctx);
+        self.tick_listening();
         self.sync_album_art(ctx);
         self.handle_shortcuts(ctx);
         self.handle_window_resize_edges(ctx);
@@ -4530,6 +5608,9 @@ impl eframe::App for MusicPlayerApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.audio.stop();
+        self.finalize_listen_session();
+        self.history.save_if_dirty();
+        self.analysis.save_if_dirty();
         self.config.save();
     }
 }

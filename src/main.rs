@@ -7,6 +7,7 @@ mod config;
 mod i18n;
 mod metadata;
 mod playlists;
+mod recommend;
 mod subtitles;
 
 use app::MusicPlayerApp;

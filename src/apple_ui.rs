@@ -181,6 +181,7 @@ pub enum Icon {
     ChevronDown,
     Check,
     Trash,
+    Home,
 }
 
 /// Crisp vector icon painter (zero emoji dependency)
@@ -657,6 +658,24 @@ pub fn paint_icon(painter: &egui::Painter, center: Pos2, size: f32, icon: Icon, 
                 Pos2::new(center.x + r * 0.46, center.y + r * 0.60),
             );
             painter.rect_stroke(body, CornerRadius::same(2), st, StrokeKind::Inside);
+        }
+        Icon::Home => {
+            let roof = vec![
+                Pos2::new(center.x - r * 0.64, center.y - r * 0.04),
+                Pos2::new(center.x, center.y - r * 0.62),
+                Pos2::new(center.x + r * 0.64, center.y - r * 0.04),
+            ];
+            painter.add(Shape::line(roof, st));
+            let body = Rect::from_min_max(
+                Pos2::new(center.x - r * 0.44, center.y - r * 0.04),
+                Pos2::new(center.x + r * 0.44, center.y + r * 0.58),
+            );
+            painter.rect_stroke(body, CornerRadius::same(1), st, StrokeKind::Inside);
+            let door = Rect::from_min_max(
+                Pos2::new(center.x - r * 0.13, center.y + r * 0.2),
+                Pos2::new(center.x + r * 0.13, center.y + r * 0.58),
+            );
+            painter.rect_stroke(door, CornerRadius::same(1), st, StrokeKind::Inside);
         }
     }
 }
