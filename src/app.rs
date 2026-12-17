@@ -29,6 +29,7 @@ use rand::Rng;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 // Media-key support (Windows): the window procedure stashes the pressed media
@@ -238,8 +239,8 @@ pub struct MusicPlayerApp {
     // Async thumbnail cache for Albums / Artists grids
     art_cache: HashMap<PathBuf, Option<TextureHandle>>,
     art_pending: HashSet<PathBuf>,
-    art_req_tx: Sender<PathBuf>,
-    art_res_rx: Receiver<(PathBuf, Option<(usize, usize, Vec<u8>)>)>,
+    art_req_tx: Sender<(PathBuf, u32)>,
+    art_res_rx: Receiver<(PathBuf, u32, Option<(usize, usize, Vec<u8>)>)>,
 
     // Seek bar state
     is_seeking: bool,
@@ -368,17 +369,29 @@ impl MusicPlayerApp {
         let library_load_rx = Some(rx);
         let loading_notice = tr(Lang::from_code(&config.language), "status_scanning").to_string();
 
-        // Single dedicated worker thread for album/artist grid thumbnails
-        let (art_req_tx, art_req_rx) = mpsc::channel::<PathBuf>();
-        let (art_res_tx, art_res_rx) = mpsc::channel::<(PathBuf, Option<(usize, usize, Vec<u8>)>)>();
-        std::thread::spawn(move || {
-            while let Ok(path) = art_req_rx.recv() {
-                let rgba = load_album_art_rgba(&path, 192);
-                if art_res_tx.send((path, rgba)).is_err() {
-                    break;
-                }
+        // Parallel worker pool for cover art: grid thumbnails (192px) and the
+        // now-playing high-res cover (512px). Disk-cached, so most loads are instant.
+        let (art_req_tx, art_req_rx) = mpsc::channel::<(PathBuf, u32)>();
+        let (art_res_tx, art_res_rx) =
+            mpsc::channel::<(PathBuf, u32, Option<(usize, usize, Vec<u8>)>)>();
+        {
+            let queue = Arc::new(Mutex::new(art_req_rx));
+            let num_workers = std::thread::available_parallelism()
+                .map(|n| n.get().clamp(2, 8))
+                .unwrap_or(4);
+            for _ in 0..num_workers {
+                let q = Arc::clone(&queue);
+                let rtx = art_res_tx.clone();
+                std::thread::spawn(move || {
+                    while let Ok((path, size)) = q.lock().unwrap().recv() {
+                        let rgba = load_album_art_rgba(&path, size);
+                        if rtx.send((path, size, rgba)).is_err() {
+                            break;
+                        }
+                    }
+                });
             }
-        });
+        }
 
         // Background audio analysis worker (feeds the Home recommendation engine)
         let (analysis_tx, analysis_job_rx) = mpsc::channel::<AnalysisJob>();
@@ -669,17 +682,24 @@ impl MusicPlayerApp {
 
     fn poll_art_thumbs(&mut self, ctx: &egui::Context) {
         let mut updated = false;
-        while let Ok((path, rgba_opt)) = self.art_res_rx.try_recv() {
+        while let Ok((path, size, rgba_opt)) = self.art_res_rx.try_recv() {
             self.art_pending.remove(&path);
             let tex = rgba_opt.map(|(w, h, rgba)| {
                 let img = ColorImage::from_rgba_unmultiplied([w, h], &rgba);
                 ctx.load_texture(
-                    format!("thumb_{}", path.display()),
+                    format!("art_{}_{}", path.display(), size),
                     img,
                     TextureOptions::LINEAR,
                 )
             });
-            self.art_cache.insert(path, tex);
+            if size >= 512 {
+                // High-res now-playing cover: apply only if it's still the current track.
+                if self.album_art_path.as_ref() == Some(&path) {
+                    self.album_art = tex;
+                }
+            } else {
+                self.art_cache.insert(path, tex);
+            }
             updated = true;
         }
         if updated {
@@ -979,7 +999,7 @@ impl MusicPlayerApp {
         }
         if !self.art_pending.contains(path) {
             self.art_pending.insert(path.to_path_buf());
-            let _ = self.art_req_tx.send(path.to_path_buf());
+            let _ = self.art_req_tx.send((path.to_path_buf(), 192));
         }
         None
     }
@@ -1438,7 +1458,7 @@ impl MusicPlayerApp {
         }
     }
 
-    fn sync_album_art(&mut self, ctx: &egui::Context) {
+    fn sync_album_art(&mut self) {
         let current_path = self
             .playing_track_idx
             .and_then(|i| self.tracks.get(i))
@@ -1448,16 +1468,9 @@ impl MusicPlayerApp {
         }
         self.album_art_path = current_path.clone();
         self.album_art = None;
+        // Load off the UI thread; poll_art_thumbs applies the result.
         if let Some(path) = current_path {
-            if let Some((w, h, rgba)) = load_album_art_rgba(&path, 512) {
-                let img = ColorImage::from_rgba_unmultiplied([w, h], &rgba);
-                let tex = ctx.load_texture(
-                    format!("album_art_{}", path.display()),
-                    img,
-                    TextureOptions::LINEAR,
-                );
-                self.album_art = Some(tex);
-            }
+            let _ = self.art_req_tx.send((path, 512));
         }
     }
 
@@ -7300,7 +7313,7 @@ impl eframe::App for MusicPlayerApp {
         self.poll_analysis(ctx);
         self.poll_media_keys();
         self.tick_listening();
-        self.sync_album_art(ctx);
+        self.sync_album_art();
         self.handle_shortcuts(ctx);
         self.handle_window_resize_edges(ctx);
 

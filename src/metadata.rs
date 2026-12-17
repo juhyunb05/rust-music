@@ -707,8 +707,38 @@ pub fn scan_directories_async(
     });
 }
 
+/// Disk cache file for a decoded cover thumbnail, keyed by path + mtime + size
+/// so edited files and different sizes never collide.
+fn art_cache_file(path: &Path, size: u32) -> PathBuf {
+    use std::hash::{Hash, Hasher};
+    let (sz, mt) = file_stat(path);
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    path.hash(&mut h);
+    sz.hash(&mut h);
+    mt.hash(&mut h);
+    size.hash(&mut h);
+    let dir = match std::env::var("APPDATA") {
+        Ok(appdata) => PathBuf::from(appdata).join(crate::APPDATA_DIR),
+        Err(_) => PathBuf::from("."),
+    }
+    .join("art_cache");
+    let _ = std::fs::create_dir_all(&dir);
+    // JPEG: covers are opaque photos, ~5x smaller than PNG at thumbnail size.
+    dir.join(format!("{:016x}.jpg", h.finish()))
+}
+
 /// Load embedded album cover art (or sidecar cover image in the same folder) as RGBA bytes.
+/// Results are cached on disk so repeat loads skip re-parsing the audio file.
 pub fn load_album_art_rgba(path: &Path, target_size: u32) -> Option<(usize, usize, Vec<u8>)> {
+    let cache_file = art_cache_file(path, target_size);
+    if let Ok(bytes) = std::fs::read(&cache_file) {
+        if let Ok(img) = image::load_from_memory(&bytes) {
+            let rgba = img.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            return Some((w as usize, h as usize, rgba.into_raw()));
+        }
+    }
+
     let mut raw_bytes: Option<Vec<u8>> = None;
 
     // 1. Try embedded cover art from audio file tags
@@ -758,6 +788,7 @@ pub fn load_album_art_rgba(path: &Path, target_size: u32) -> Option<(usize, usiz
     let img = image::load_from_memory(&bytes).ok()?;
     let size = target_size.max(64);
     let thumb = img.resize_to_fill(size, size, image::imageops::FilterType::Triangle);
+    let _ = thumb.save(&cache_file);
     let rgba = thumb.to_rgba8();
     let (w, h) = rgba.dimensions();
     Some((w as usize, h as usize, rgba.into_raw()))
@@ -1069,5 +1100,25 @@ mod tests {
         assert_eq!(parse_replaygain_db("+2.1 dB"), Some(2.1));
         assert_eq!(parse_replaygain_db("-6.3"), Some(-6.3));
         assert_eq!(parse_replaygain_db("loud"), None);
+    }
+
+    #[test]
+    fn test_album_art_disk_cache_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("rustmusic_art_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_audio = dir.join("song.mp3"); // intentionally nonexistent
+
+        // Prime the disk cache with a 64x64 PNG; the hit path must not need the audio file.
+        let cache = art_cache_file(&fake_audio, 192);
+        image::DynamicImage::new_rgb8(64, 64).save(&cache).unwrap();
+        let (w, h, rgba) = load_album_art_rgba(&fake_audio, 192).unwrap();
+        assert_eq!((w, h), (64, 64));
+        assert_eq!(rgba.len(), 64 * 64 * 4);
+
+        // A different size is a different cache key: miss + no audio file => None.
+        assert!(load_album_art_rgba(&fake_audio, 512).is_none());
+
+        let _ = std::fs::remove_file(&cache);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
