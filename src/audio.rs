@@ -825,10 +825,6 @@ impl AudioEngine {
         self.lang = lang;
     }
 
-    pub fn init_error(&self) -> Option<&str> {
-        self.init_error.as_deref()
-    }
-
     pub fn poll_init(&mut self) {
         self.ensure_stream();
     }

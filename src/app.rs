@@ -310,7 +310,6 @@ pub struct MusicPlayerApp {
     /// Sleep timer: when set, playback stops at this instant.
     sleep_timer_ends: Option<Instant>,
     show_search_help: bool,
-    status_notice: String,
     focus_search_requested: bool,
     startup_frames: u32,
 }
@@ -344,11 +343,6 @@ impl MusicPlayerApp {
         if let Some(h) = hwnd {
             install_media_key_hook(h, cc.egui_ctx.clone());
         }
-        let init_notice = audio
-            .init_error()
-            .map(|e| e.to_string())
-            .unwrap_or_else(|| tr(Lang::from_code(&config.language), "status_ready").to_string());
-
         let load_tracks = !config.directories.is_empty();
         let pending_startup_scan = load_tracks && config.scan_on_startup;
         let (tx, rx) = mpsc::channel();
@@ -367,7 +361,6 @@ impl MusicPlayerApp {
             let _ = tx.send(StartupMsg::Done(playlists));
         });
         let library_load_rx = Some(rx);
-        let loading_notice = tr(Lang::from_code(&config.language), "status_scanning").to_string();
 
         // Parallel worker pool for cover art: grid thumbnails (192px) and the
         // now-playing high-res cover (512px). Disk-cached, so most loads are instant.
@@ -476,16 +469,13 @@ impl MusicPlayerApp {
             now_playing_expanded: false,
             sleep_timer_ends: None,
             show_search_help: false,
-            status_notice: if pending_startup_scan { loading_notice } else { init_notice },
             focus_search_requested: false,
             startup_frames: 0,
         }
     }
 
     fn show_toast(&mut self, msg: impl Into<String>) {
-        let s = msg.into();
-        self.status_notice = s.clone();
-        self.toast = Some((s, Instant::now()));
+        self.toast = Some((msg.into(), Instant::now()));
     }
 
     fn apply_theme(&mut self, ctx: &egui::Context, dark: bool) {
@@ -622,7 +612,6 @@ impl MusicPlayerApp {
         self.scan_rx = Some(rx);
         self.is_scanning = true;
         self.scan_progress = (0, 0);
-        self.status_notice = self.tr("status_scanning").to_string();
         let existing = self.tracks.clone();
         scan_directories_async(self.config.directories.clone(), existing, tx);
     }
@@ -634,9 +623,6 @@ impl MusicPlayerApp {
                 match msg {
                     ScanMessage::Started { total } => {
                         self.scan_progress = (0, total);
-                        self.status_notice = self
-                            .tr("status_scan_start")
-                            .replace("{count}", &total.to_string());
                     }
                     ScanMessage::Batch {
                         tracks: batch,
@@ -647,10 +633,6 @@ impl MusicPlayerApp {
                         // until the scan finishes, then swaps in one step.
                         self.scan_buffer.extend(batch);
                         self.scan_progress = (scanned, total);
-                        self.status_notice = self
-                            .tr("status_scan_progress")
-                            .replace("{done}", &self.scan_buffer.len().to_string())
-                            .replace("{total}", &total.to_string());
                     }
                     ScanMessage::Finished { total } => {
                         self.scan_progress = (total, total);
@@ -673,9 +655,6 @@ impl MusicPlayerApp {
             save_library_cache_async(self.tracks.clone());
             self.home_dirty = true;
             self.schedule_analysis();
-            self.status_notice = self
-                .tr("status_library_ready")
-                .replace("{count}", &self.tracks.len().to_string());
             self.try_resume_last_track();
         }
     }
@@ -1036,7 +1015,6 @@ impl MusicPlayerApp {
         let (tx, rx) = mpsc::channel();
         self.lyrics_rx = Some(rx);
         self.is_fetching_lyrics = true;
-        self.status_notice = self.tr("status_fetching_lyrics").to_string();
         let lang = self.lang();
         fetch_synced_lyrics_async(
             track.path,
@@ -1304,7 +1282,6 @@ impl MusicPlayerApp {
                 self.lyrics_rx = None;
                 self.is_fetching_lyrics = false;
                 self.lyrics_mode = LyricsMode::View;
-                self.status_notice = self.tr("status_now_playing").replace("{title}", &track.title);
 
                 if self.config.auto_fetch_synced_lyrics && !self.subtitles.is_synced {
                     self.trigger_online_lyrics_fetch();
@@ -1352,7 +1329,6 @@ impl MusicPlayerApp {
                     self.play_track_index(self.filtered_indices[0]);
                 } else {
                     self.audio.stop();
-                    self.status_notice = self.tr("status_playlist_end").to_string();
                 }
             }
             None => self.play_track_index(self.filtered_indices[0]),
@@ -2123,18 +2099,6 @@ impl MusicPlayerApp {
         bot_ui.set_clip_rect(bot_rect);
         bot_ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
 
-        bot_ui.horizontal(|ui| {
-            ui.add_space(6.0);
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(&self.status_notice)
-                        .size(11.0)
-                        .color(theme.text_muted),
-                )
-                .truncate(),
-            );
-        });
-
         if self.is_scanning {
             let (scanned, total) = self.scan_progress;
             let frac = if total > 0 {
@@ -2165,7 +2129,7 @@ impl MusicPlayerApp {
                 ui,
                 theme,
                 self.tr("btn_settings"),
-                Some(Icon::Sliders),
+                Some(Icon::Settings),
                 ButtonVariant::Ghost,
                 28.0,
             )
