@@ -69,6 +69,65 @@ enum LyricsMode {
     TapSync,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HistoryOp {
+    Push,
+    MoveTo(usize),
+    Keep,
+}
+
+#[derive(Default)]
+struct PlaybackHistory {
+    entries: Vec<PathBuf>,
+    cursor: Option<usize>,
+}
+
+impl PlaybackHistory {
+    const MAX_LEN: usize = 200;
+
+    fn push(&mut self, path: PathBuf) {
+        if let Some(cur) = self.cursor {
+            if self.entries.get(cur) == Some(&path) {
+                return;
+            }
+            self.entries.truncate(cur + 1);
+        }
+        if self.entries.last() != Some(&path) {
+            self.entries.push(path);
+            if self.entries.len() > Self::MAX_LEN {
+                self.entries.remove(0);
+            }
+        }
+        self.cursor = Some(self.entries.len() - 1);
+    }
+
+    fn set_cursor(&mut self, pos: usize) {
+        if pos < self.entries.len() {
+            self.cursor = Some(pos);
+        }
+    }
+
+    fn prev_candidate(&self, resolve: impl Fn(&Path) -> Option<usize>) -> Option<(usize, usize)> {
+        let cur = self.cursor?;
+        for i in (0..cur).rev() {
+            if let Some(idx) = resolve(&self.entries[i]) {
+                return Some((i, idx));
+            }
+        }
+        None
+    }
+
+    fn next_candidate(&self, resolve: impl Fn(&Path) -> Option<usize>) -> Option<(usize, usize)> {
+        let cur = self.cursor?;
+        for i in (cur + 1)..self.entries.len() {
+            if let Some(idx) = resolve(&self.entries[i]) {
+                return Some((i, idx));
+            }
+        }
+        None
+    }
+}
+
 pub struct MusicPlayerApp {
     hwnd: Option<isize>,
     config: AppConfig,
@@ -88,6 +147,7 @@ pub struct MusicPlayerApp {
     // Selection & playback tracking
     selected_track_idx: Option<usize>,
     playing_track_idx: Option<usize>,
+    play_history: PlaybackHistory,
     selected_dir_idx: Option<usize>,
 
     // High-res Now Playing cover art
@@ -238,6 +298,7 @@ impl MusicPlayerApp {
             sort_asc: true,
             selected_track_idx: None,
             playing_track_idx: None,
+            play_history: PlaybackHistory::default(),
             selected_dir_idx: None,
             album_art: None,
             album_art_path: None,
@@ -469,6 +530,7 @@ impl MusicPlayerApp {
             self.filtered_indices = (0..self.tracks.len()).collect();
             self.selected_track_idx = None;
             self.playing_track_idx = None;
+            self.play_history.cursor = None;
             self.sort_tracks();
             save_library_cache_async(self.tracks.clone());
             self.home_dirty = true;
@@ -1010,7 +1072,38 @@ impl MusicPlayerApp {
         self.sort_tracks();
     }
 
+    fn find_track_idx_by_path(&self, path: &Path) -> Option<usize> {
+        self.tracks.iter().position(|t| t.path == path)
+    }
+
+    fn pick_random_filtered_index(&self) -> Option<usize> {
+        if self.filtered_indices.is_empty() {
+            return None;
+        }
+        let mut rng = rand::thread_rng();
+        if self.filtered_indices.len() > 1 {
+            if let Some(cur) = self.playing_track_idx {
+                if self.filtered_indices.contains(&cur) {
+                    let candidates: Vec<usize> = self
+                        .filtered_indices
+                        .iter()
+                        .copied()
+                        .filter(|&i| i != cur)
+                        .collect();
+                    if !candidates.is_empty() {
+                        return Some(candidates[rng.gen_range(0..candidates.len())]);
+                    }
+                }
+            }
+        }
+        Some(self.filtered_indices[rng.gen_range(0..self.filtered_indices.len())])
+    }
+
     fn play_track_index(&mut self, idx: usize) {
+        self.play_track_with_history(idx, HistoryOp::Push);
+    }
+
+    fn play_track_with_history(&mut self, idx: usize, history_op: HistoryOp) {
         let Some(track) = self.tracks.get(idx).cloned() else {
             return;
         };
@@ -1019,6 +1112,11 @@ impl MusicPlayerApp {
             Ok(()) => {
                 self.playing_track_idx = Some(idx);
                 self.selected_track_idx = Some(idx);
+                match history_op {
+                    HistoryOp::Push => self.play_history.push(track.path.clone()),
+                    HistoryOp::MoveTo(pos) => self.play_history.set_cursor(pos),
+                    HistoryOp::Keep => {}
+                }
                 self.subtitles =
                     load_subtitles_for_track(&track.path, track.embedded_lyrics.as_deref());
                 self.subtitle_offset_ms = 0;
@@ -1044,14 +1142,21 @@ impl MusicPlayerApp {
         }
         if auto_advance && self.config.repeat_mode == RepeatMode::One {
             if let Some(idx) = self.playing_track_idx {
-                self.play_track_index(idx);
+                self.play_track_with_history(idx, HistoryOp::Keep);
                 return;
             }
         }
         if self.config.shuffle {
-            let mut rng = rand::thread_rng();
-            let pick = rng.gen_range(0..self.filtered_indices.len());
-            self.play_track_index(self.filtered_indices[pick]);
+            if let Some((next_pos, idx)) = self
+                .play_history
+                .next_candidate(|p| self.find_track_idx_by_path(p))
+            {
+                self.play_track_with_history(idx, HistoryOp::MoveTo(next_pos));
+                return;
+            }
+            if let Some(pick_idx) = self.pick_random_filtered_index() {
+                self.play_track_with_history(pick_idx, HistoryOp::Push);
+            }
             return;
         }
         let current_pos = self
@@ -1081,10 +1186,29 @@ impl MusicPlayerApp {
         if self.audio.position_secs() > 3.0 {
             if let Some(idx) = self.playing_track_idx {
                 if self.audio.seek(0.0).is_err() {
-                    self.play_track_index(idx);
+                    self.play_track_with_history(idx, HistoryOp::Keep);
                 }
                 return;
             }
+        }
+        if self.config.shuffle {
+            if let Some((prev_pos, idx)) = self
+                .play_history
+                .prev_candidate(|p| self.find_track_idx_by_path(p))
+            {
+                self.play_track_with_history(idx, HistoryOp::MoveTo(prev_pos));
+                return;
+            }
+            if let Some(idx) = self.playing_track_idx {
+                if self.audio.seek(0.0).is_err() {
+                    self.play_track_with_history(idx, HistoryOp::Keep);
+                }
+                return;
+            }
+            if let Some(pick_idx) = self.pick_random_filtered_index() {
+                self.play_track_with_history(pick_idx, HistoryOp::Push);
+            }
+            return;
         }
         let current_pos = self
             .playing_track_idx
@@ -5943,5 +6067,67 @@ impl MusicPlayerApp {
             Pos2::new(line_x + half_w, (bottom - 8.0).max(top + 16.0)),
         );
         ui.painter().rect_filled(bar, CornerRadius::same(2), color);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn resolver<'a>(tracks: &'a [PathBuf]) -> impl Fn(&Path) -> Option<usize> + 'a {
+        move |p| tracks.iter().position(|t| t == p)
+    }
+
+    #[test]
+    fn playback_history_navigates_prev_and_next_in_shuffle() {
+        let tracks: Vec<PathBuf> = ["a.mp3", "b.mp3", "c.mp3", "d.mp3"]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        let resolve = resolver(&tracks);
+
+        let mut h = PlaybackHistory::default();
+        h.push(tracks[2].clone()); // c
+        h.push(tracks[0].clone()); // a
+        h.push(tracks[3].clone()); // d
+        assert_eq!(h.cursor, Some(2));
+
+        // Prev -> a
+        let (pos, idx) = h.prev_candidate(&resolve).unwrap();
+        assert_eq!((pos, idx), (1, 0));
+        h.set_cursor(pos);
+
+        // Prev -> c
+        let (pos, idx) = h.prev_candidate(&resolve).unwrap();
+        assert_eq!((pos, idx), (0, 2));
+        h.set_cursor(pos);
+
+        // Prev at start -> None
+        assert!(h.prev_candidate(&resolve).is_none());
+
+        // Next -> a
+        let (pos, idx) = h.next_candidate(&resolve).unwrap();
+        assert_eq!((pos, idx), (1, 0));
+        h.set_cursor(pos);
+
+        // Playing a new track 'b' from middle truncates 'd'
+        h.push(tracks[1].clone());
+        assert_eq!(h.entries, vec![tracks[2].clone(), tracks[0].clone(), tracks[1].clone()]);
+        assert_eq!(h.cursor, Some(2));
+        assert!(h.next_candidate(&resolve).is_none());
+    }
+
+    #[test]
+    fn playback_history_skips_missing_tracks() {
+        let tracks: Vec<PathBuf> = ["a.mp3", "c.mp3"].iter().map(PathBuf::from).collect();
+        let resolve = resolver(&tracks);
+
+        let mut h = PlaybackHistory::default();
+        h.push(PathBuf::from("a.mp3"));
+        h.push(PathBuf::from("deleted.mp3"));
+        h.push(PathBuf::from("c.mp3"));
+
+        let (pos, idx) = h.prev_candidate(&resolve).unwrap();
+        assert_eq!((pos, idx), (0, 0));
     }
 }
