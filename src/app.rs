@@ -3763,6 +3763,7 @@ impl MusicPlayerApp {
         let w_album = flex * 0.28;
 
         let fixed_album_order = matches!(self.active_view, ActiveView::AlbumDetail(_));
+        let show_num = !matches!(self.active_view, ActiveView::AllSongs);
         let cur_sort_col = if fixed_album_order { SortColumn::TrackNum } else { self.sort_col };
         let cur_sort_asc = if fixed_album_order { true } else { self.sort_asc };
         ui.horizontal(|ui| {
@@ -3775,11 +3776,15 @@ impl MusicPlayerApp {
                 }
             };
             ui.add_space(w_art);
-            if !fixed_album_order
+            if show_num
+                && !fixed_album_order
                 && ui_kit::column_header(ui, theme, "#", ind(SortColumn::TrackNum), w_num, false)
                     .clicked()
             {
                 self.toggle_sort(SortColumn::TrackNum);
+            }
+            if !show_num {
+                ui.add_space(w_num);
             }
             if !fixed_album_order
                 && ui_kit::column_header(ui, theme, self.tr("col_title"), ind(SortColumn::Title), w_title, false)
@@ -3909,7 +3914,7 @@ impl MusicPlayerApp {
                                 Icon::Play,
                                 if is_playing { theme.accent_text } else { theme.text_primary },
                             );
-                        } else {
+                        } else if show_num {
                             let num_s = track
                                 .track_number
                                 .map(|n| n.to_string())
