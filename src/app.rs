@@ -196,6 +196,8 @@ pub struct MusicPlayerApp {
     show_new_playlist_modal: bool,
     new_playlist_name: String,
     pending_playlist_track: Option<PathBuf>,
+    /// Playlist index awaiting "already contains this track — add anyway?" confirmation
+    confirm_dup_pl: Option<usize>,
     show_settings: bool,
     settings_tab: SettingsTab,
     confirm_reset_settings: bool,
@@ -358,6 +360,7 @@ impl MusicPlayerApp {
             pending_resume_track: startup_resume_track,
             new_playlist_name: String::new(),
             pending_playlist_track: None,
+            confirm_dup_pl: None,
             toast: None,
             scan_rx: None,
             scan_buffer: Vec::new(),
@@ -462,13 +465,13 @@ impl MusicPlayerApp {
         }
     }
 
-    fn add_track_to_playlist(&mut self, pl_idx: usize, track_path: &Path) {
+    fn add_track_to_playlist(&mut self, pl_idx: usize, track_path: &Path, force: bool) {
         let lang = self.lang();
         let Some(pl) = self.playlists.get_mut(pl_idx) else {
             return;
         };
         let name = pl.name.clone();
-        if pl.tracks.iter().any(|p| paths_equal(p, track_path)) {
+        if !force && pl.tracks.iter().any(|p| paths_equal(p, track_path)) {
             self.show_toast(tr(lang, "pl_dup").replace("{name}", &name));
             return;
         }
@@ -1539,6 +1542,9 @@ impl MusicPlayerApp {
                 self.show_settings = false;
             } else if self.show_new_playlist_modal {
                 self.show_new_playlist_modal = false;
+                self.pending_playlist_track = None;
+            } else if self.confirm_dup_pl.is_some() {
+                self.confirm_dup_pl = None;
                 self.pending_playlist_track = None;
             } else if self.show_search_help {
                 self.show_search_help = false;
@@ -3722,6 +3728,7 @@ impl MusicPlayerApp {
         let mut inspect_requested: Option<(usize, bool)> = None;
         let mut like_toggle_path: Option<PathBuf> = None;
         let mut add_to_pl: Option<(usize, PathBuf)> = None;
+        let mut confirm_dup: Option<(usize, PathBuf)> = None;
         let mut remove_from_pl: Option<(usize, PathBuf)> = None;
         let mut reveal_path: Option<PathBuf> = None;
         let is_audio_playing = self.audio.state() == PlaybackState::Playing;
@@ -3937,8 +3944,21 @@ impl MusicPlayerApp {
                                 }
                             } else {
                                 for (pi, pname) in &playlists_snapshot {
-                                    if ui.button(pname).clicked() {
-                                        add_to_pl = Some((*pi, t_path.clone()));
+                                    let contains = self.playlists[*pi]
+                                        .tracks
+                                        .iter()
+                                        .any(|t| paths_equal(t, &t_path));
+                                    let label = if contains {
+                                        format!("✓ {}", pname)
+                                    } else {
+                                        pname.clone()
+                                    };
+                                    if ui.button(label).clicked() {
+                                        if contains {
+                                            confirm_dup = Some((*pi, t_path.clone()));
+                                        } else {
+                                            add_to_pl = Some((*pi, t_path.clone()));
+                                        }
                                         ui.close_menu();
                                     }
                                 }
@@ -3971,7 +3991,11 @@ impl MusicPlayerApp {
             self.toggle_like(&p);
         }
         if let Some((pi, p)) = add_to_pl {
-            self.add_track_to_playlist(pi, &p);
+            self.add_track_to_playlist(pi, &p, false);
+        }
+        if let Some((pi, p)) = confirm_dup {
+            self.confirm_dup_pl = Some(pi);
+            self.pending_playlist_track = Some(p);
         }
         if let Some((pi, p)) = remove_from_pl {
             self.remove_track_from_playlist(pi, &p);
@@ -5459,13 +5483,20 @@ impl MusicPlayerApp {
         if pl_resp.clicked() {
             ui.memory_mut(|mem| mem.toggle_popup(pl_popup_id));
         }
-        let playlists_snapshot: Vec<(usize, String)> = self
+        let playlists_snapshot: Vec<(usize, String, bool)> = self
             .playlists
             .iter()
             .enumerate()
-            .map(|(i, p)| (i, p.name.clone()))
+            .map(|(i, p)| {
+                (
+                    i,
+                    p.name.clone(),
+                    p.tracks.iter().any(|t| paths_equal(t, track_path)),
+                )
+            })
             .collect();
         let mut add_to_pl: Option<usize> = None;
+        let mut confirm_dup: Option<usize> = None;
         let mut open_new_playlist = false;
         egui::popup::popup_above_or_below_widget(
             ui,
@@ -5478,9 +5509,16 @@ impl MusicPlayerApp {
                 if playlists_snapshot.is_empty() {
                     pui.label(self.tr("pl_popup_empty"));
                 } else {
-                    for (pi, pname) in &playlists_snapshot {
-                        if pui.button(pname).clicked() {
-                            add_to_pl = Some(*pi);
+                    for (pi, pname, contains) in &playlists_snapshot {
+                        let icon = if *contains { Some(Icon::Check) } else { None };
+                        if ui_kit::button(pui, theme, pname, icon, ButtonVariant::Ghost, 26.0)
+                            .clicked()
+                        {
+                            if *contains {
+                                confirm_dup = Some(*pi);
+                            } else {
+                                add_to_pl = Some(*pi);
+                            }
                         }
                     }
                 }
@@ -5491,7 +5529,11 @@ impl MusicPlayerApp {
             },
         );
         if let Some(pi) = add_to_pl {
-            self.add_track_to_playlist(pi, track_path);
+            self.add_track_to_playlist(pi, track_path, false);
+        }
+        if let Some(pi) = confirm_dup {
+            self.confirm_dup_pl = Some(pi);
+            self.pending_playlist_track = Some(track_path.to_path_buf());
         }
         if open_new_playlist {
             ui.memory_mut(|mem| mem.toggle_popup(pl_popup_id));
@@ -6674,7 +6716,7 @@ impl MusicPlayerApp {
                     self.active_view = ActiveView::Playlist(idx);
                     self.rebuild_filter();
                     if let Some(track_path) = pending_track {
-                        self.add_track_to_playlist(idx, &track_path);
+                        self.add_track_to_playlist(idx, &track_path, false);
                     } else {
                         self.show_toast(self.tr("toast_pl_created").replace("{name}", &name));
                     }
@@ -6688,6 +6730,63 @@ impl MusicPlayerApp {
     }
 
     /// Clean floating toast notification
+    fn draw_confirm_dup_playlist_modal(&mut self, ctx: &egui::Context) {
+        let Some(pl_idx) = self.confirm_dup_pl else {
+            return;
+        };
+        let Some(pl) = self.playlists.get(pl_idx) else {
+            self.confirm_dup_pl = None;
+            return;
+        };
+        let theme = self.theme;
+        let name = pl.name.clone();
+        let msg = self.tr("pl_dup_confirm").replace("{name}", &name);
+        egui::Window::new(self.tr("modal_dup_pl"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_min_width(340.0);
+                ui.spacing_mut().item_spacing.y = 12.0;
+                ui.label(
+                    egui::RichText::new(msg)
+                        .size(12.5)
+                        .color(theme.text_primary),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if ui_kit::button(
+                        ui,
+                        theme,
+                        self.tr("btn_add_again"),
+                        Some(Icon::Plus),
+                        ButtonVariant::Primary,
+                        30.0,
+                    )
+                    .clicked()
+                    {
+                        if let Some(track) = self.pending_playlist_track.take() {
+                            self.add_track_to_playlist(pl_idx, &track, true);
+                        }
+                        self.confirm_dup_pl = None;
+                    }
+                    if ui_kit::button(
+                        ui,
+                        theme,
+                        self.tr("btn_cancel"),
+                        None,
+                        ButtonVariant::Secondary,
+                        30.0,
+                    )
+                    .clicked()
+                    {
+                        self.confirm_dup_pl = None;
+                        self.pending_playlist_track = None;
+                    }
+                });
+            });
+    }
+
     fn draw_toast(&mut self, ctx: &egui::Context) {
         let Some((msg, created_at)) = self.toast.clone() else {
             return;
@@ -7013,6 +7112,7 @@ impl eframe::App for MusicPlayerApp {
         self.draw_toast(ctx);
         self.draw_search_help_sheet(ctx);
         self.draw_new_playlist_modal(ctx);
+        self.draw_confirm_dup_playlist_modal(ctx);
         self.draw_settings_modal(ctx);
     }
 
