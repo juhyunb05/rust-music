@@ -518,13 +518,23 @@ impl Source for SymphoniaSource {
 /// ISO graphic-equalizer band center frequencies (Hz).
 pub const EQ_FREQS: [f32; 10] = [32.0, 64.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0];
 
-/// Preset EQ curves (10 bands, dB) offered in Settings.
-pub const EQ_PRESETS: [(&str, [f32; 10]); 5] = [
+/// Filter type per band: 0 = lowshelf, 1 = peaking, 2 = highshelf.
+const EQ_KINDS: [u8; 10] = [0, 1, 1, 1, 1, 1, 1, 1, 1, 2];
+
+/// Preset EQ curves (10 bands, dB) offered in the equalizer window.
+pub const EQ_PRESETS: [(&str, [f32; 10]); 12] = [
     ("Flat", [0.0; 10]),
     ("Bass Boost", [8.0, 6.0, 4.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+    ("Sub Bass", [9.0, 7.0, 4.0, 1.0, 0.0, 0.0, 0.0, 0.0, 2.0, 3.0]),
     ("Vocal", [-2.0, -1.0, 0.0, 2.0, 4.0, 4.0, 2.0, 0.0, 0.0, 0.0]),
     ("Rock", [5.0, 3.0, 0.0, 0.0, -2.0, 0.0, 2.0, 4.0, 5.0, 5.0]),
-    ("Acoustic", [3.0, 2.0, 0.0, 1.0, 2.0, 2.0, 1.0, 0.0, 2.0, 3.0]),
+    ("Pop", [2.0, 3.0, 5.0, 3.0, 0.0, -1.0, 1.0, 3.0, 4.0, 3.0]),
+    ("Jazz", [3.0, 2.0, 0.0, 1.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0]),
+    ("Classical", [4.0, 3.0, 2.0, 0.0, -1.0, -1.0, 0.0, 2.0, 3.0, 4.0]),
+    ("Electronic", [6.0, 4.0, 1.0, 0.0, -2.0, 0.0, 0.0, 2.0, 5.0, 6.0]),
+    ("Dance", [7.0, 5.0, 2.0, 0.0, -1.0, 1.0, 2.0, 4.0, 6.0, 7.0]),
+    ("Live", [-1.0, 0.0, 2.0, 3.0, 1.0, 0.0, 2.0, 3.0, 4.0, 4.0]),
+    ("Spoken", [-3.0, -2.0, 0.0, 2.0, 5.0, 5.0, 3.0, 1.0, 0.0, 0.0]),
 ];
 
 #[derive(Clone, Copy)]
@@ -554,42 +564,45 @@ impl Biquad {
     }
 }
 
-/// RBJ cookbook coefficients, normalized by a0. Returns identity when gain is 0.
-fn biquad_coeffs(kind: u8, f0: f32, gain_db: f32, rate: u32) -> (f32, f32, f32, f32, f32) {
+/// RBJ cookbook coefficients, normalized by a0. `q` controls band width
+/// (shelves: slope; peaking: bandwidth). Returns identity when gain is 0.
+fn biquad_coeffs(kind: u8, f0: f32, gain_db: f32, q: f32, rate: u32) -> (f32, f32, f32, f32, f32) {
     if gain_db.abs() < 0.01 {
         return (1.0, 0.0, 0.0, 0.0, 0.0);
     }
     let a = 10f32.powf(gain_db / 40.0);
     let sw = (2.0 * std::f32::consts::PI * f0 / rate as f32).sin();
     let cw = (2.0 * std::f32::consts::PI * f0 / rate as f32).cos();
-    let alpha = sw / 2.0 * std::f32::consts::SQRT_2; // Q = 1/sqrt(2)
+    let q = q.clamp(0.1, 8.0);
+    let alpha = sw / (2.0 * q);
     let sqrt_a = a.sqrt();
     let (b0, b1, b2, a0, a1, a2) = match kind {
         0 => {
             // lowshelf
+            let alpha = alpha * sqrt_a;
             (
-                a * ((a + 1.0) - (a - 1.0) * cw + 2.0 * sqrt_a * alpha),
+                a * ((a + 1.0) - (a - 1.0) * cw + 2.0 * alpha),
                 2.0 * a * ((a - 1.0) - (a + 1.0) * cw),
-                a * ((a + 1.0) - (a - 1.0) * cw - 2.0 * sqrt_a * alpha),
-                (a + 1.0) + (a - 1.0) * cw + 2.0 * sqrt_a * alpha,
+                a * ((a + 1.0) - (a - 1.0) * cw - 2.0 * alpha),
+                (a + 1.0) + (a - 1.0) * cw + 2.0 * alpha,
                 -2.0 * ((a - 1.0) + (a + 1.0) * cw),
-                (a + 1.0) + (a - 1.0) * cw - 2.0 * sqrt_a * alpha,
+                (a + 1.0) + (a - 1.0) * cw - 2.0 * alpha,
             )
         }
         2 => {
             // highshelf
+            let alpha = alpha * sqrt_a;
             (
-                a * ((a + 1.0) + (a - 1.0) * cw + 2.0 * sqrt_a * alpha),
+                a * ((a + 1.0) + (a - 1.0) * cw + 2.0 * alpha),
                 -2.0 * a * ((a - 1.0) + (a + 1.0) * cw),
-                a * ((a + 1.0) + (a - 1.0) * cw - 2.0 * sqrt_a * alpha),
-                (a + 1.0) - (a - 1.0) * cw + 2.0 * sqrt_a * alpha,
+                a * ((a + 1.0) + (a - 1.0) * cw - 2.0 * alpha),
+                (a + 1.0) - (a - 1.0) * cw + 2.0 * alpha,
                 2.0 * ((a - 1.0) - (a + 1.0) * cw),
-                (a + 1.0) - (a - 1.0) * cw - 2.0 * sqrt_a * alpha,
+                (a + 1.0) - (a - 1.0) * cw - 2.0 * alpha,
             )
         }
         _ => {
-            // peaking, Q = 1
-            let alpha = sw / 2.0;
+            // peaking
             (
                 1.0 + alpha * a,
                 -2.0 * cw,
@@ -608,20 +621,13 @@ struct EqChain {
     filters: Vec<[Biquad; 10]>,
 }
 
-fn build_eq(gains: [f32; 10], rate: u32, channels: usize) -> EqChain {
+fn build_eq(gains: [f32; 10], qs: [f32; 10], rate: u32, channels: usize) -> EqChain {
     let channel = || {
-        [
-            Biquad::from_coeffs(biquad_coeffs(0, EQ_FREQS[0], gains[0], rate)),
-            Biquad::from_coeffs(biquad_coeffs(1, EQ_FREQS[1], gains[1], rate)),
-            Biquad::from_coeffs(biquad_coeffs(1, EQ_FREQS[2], gains[2], rate)),
-            Biquad::from_coeffs(biquad_coeffs(1, EQ_FREQS[3], gains[3], rate)),
-            Biquad::from_coeffs(biquad_coeffs(1, EQ_FREQS[4], gains[4], rate)),
-            Biquad::from_coeffs(biquad_coeffs(1, EQ_FREQS[5], gains[5], rate)),
-            Biquad::from_coeffs(biquad_coeffs(1, EQ_FREQS[6], gains[6], rate)),
-            Biquad::from_coeffs(biquad_coeffs(1, EQ_FREQS[7], gains[7], rate)),
-            Biquad::from_coeffs(biquad_coeffs(1, EQ_FREQS[8], gains[8], rate)),
-            Biquad::from_coeffs(biquad_coeffs(2, EQ_FREQS[9], gains[9], rate)),
-        ]
+        let mut out = [Biquad { b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0, x1: 0.0, x2: 0.0, y1: 0.0, y2: 0.0 }; 10];
+        for (i, band) in out.iter_mut().enumerate() {
+            *band = Biquad::from_coeffs(biquad_coeffs(EQ_KINDS[i], EQ_FREQS[i], gains[i], qs[i], rate));
+        }
+        out
     };
     EqChain { filters: (0..channels).map(|_| channel()).collect() }
 }
@@ -631,6 +637,44 @@ impl Biquad {
         let (b0, b1, b2, a1, a2) = c;
         Self { b0, b1, b2, a1, a2, x1: 0.0, x2: 0.0, y1: 0.0, y2: 0.0 }
     }
+}
+
+/// Magnitude response of one biquad (normalized coefficients) at frequency `f`, in dB.
+fn biquad_mag_db(b0: f32, b1: f32, b2: f32, a1: f32, a2: f32, f: f32, rate: u32) -> f32 {
+    let w = 2.0 * std::f32::consts::PI * f / rate as f32;
+    let (cw, sw) = (w.cos(), w.sin());
+    // z^-1 = e^-jw, z^-2 = e^-2jw
+    let (c2, s2) = (2.0 * cw * cw - 1.0, 2.0 * sw * cw);
+    let nr = b0 + b1 * cw + b2 * c2;
+    let ni = -(b1 * sw + b2 * s2);
+    let dr = 1.0 + a1 * cw + a2 * c2;
+    let di = -(a1 * sw + a2 * s2);
+    let mag2 = (nr * nr + ni * ni) / (dr * dr + di * di).max(1e-12);
+    10.0 * mag2.max(1e-12).log10()
+}
+
+/// Frequency response (dB) of the full EQ chain — preamp plus every band —
+/// evaluated at `freqs`. Used by the equalizer window to draw the curve.
+pub fn eq_response_db(
+    gains: [f32; 10],
+    qs: [f32; 10],
+    preamp_db: f32,
+    freqs: &[f32],
+    rate: u32,
+) -> Vec<f32> {
+    let coeffs: Vec<(f32, f32, f32, f32, f32)> = (0..10)
+        .map(|i| biquad_coeffs(EQ_KINDS[i], EQ_FREQS[i], gains[i], qs[i], rate))
+        .collect();
+    freqs
+        .iter()
+        .map(|&f| {
+            let mut db = preamp_db;
+            for &(b0, b1, b2, a1, a2) in &coeffs {
+                db += biquad_mag_db(b0, b1, b2, a1, a2, f, rate);
+            }
+            db
+        })
+        .collect()
 }
 
 /// Wraps an i16 sample source, applying the EQ chain and a normalization gain.
@@ -735,6 +779,8 @@ pub struct AudioEngine {
     init_rx: Option<Receiver<Result<OutputStreamHandle, String>>>,
     eq_enabled: bool,
     eq_gains: [f32; 10],
+    eq_qs: [f32; 10],
+    eq_preamp: f32,
     normalize: bool,
     replaygain_db: Option<f32>,
 }
@@ -772,6 +818,8 @@ impl AudioEngine {
             init_rx: Some(rx),
             eq_enabled: false,
             eq_gains: [0.0; 10],
+            eq_qs: [1.0; 10],
+            eq_preamp: 0.0,
             normalize: false,
             replaygain_db: None,
         }
@@ -785,9 +833,18 @@ impl AudioEngine {
 
     /// Apply EQ / normalization settings. Restarts the current track (if any)
     /// at the same position so changes take effect immediately.
-    pub fn set_dsp(&mut self, eq_enabled: bool, eq_gains: [f32; 10], normalize: bool) {
+    pub fn set_dsp(
+        &mut self,
+        eq_enabled: bool,
+        eq_gains: [f32; 10],
+        eq_qs: [f32; 10],
+        eq_preamp: f32,
+        normalize: bool,
+    ) {
         self.eq_enabled = eq_enabled;
         self.eq_gains = eq_gains;
+        self.eq_qs = eq_qs;
+        self.eq_preamp = eq_preamp;
         self.normalize = normalize;
         if self.state != PlaybackState::Stopped {
             if let Some(path) = self.current_path.clone() {
@@ -889,8 +946,14 @@ impl AudioEngine {
         } else {
             1.0
         };
+        // The EQ preamp trims overall output; fold it into the DSP gain.
+        let gain = if self.eq_enabled {
+            gain * 10f32.powf(self.eq_preamp.clamp(-12.0, 12.0) / 20.0)
+        } else {
+            gain
+        };
         let eq = if self.eq_enabled {
-            Some(build_eq(self.eq_gains, rate, ch))
+            Some(build_eq(self.eq_gains, self.eq_qs, rate, ch))
         } else {
             None
         };
@@ -1056,7 +1119,7 @@ mod tests {
 
     #[test]
     fn dsp_flat_eq_is_identity_and_gain_applies() {
-        let eq = build_eq([0.0; 10], 44100, 1);
+        let eq = build_eq([0.0; 10], [1.0; 10], 44100, 1);
         let src = DspSource {
             inner: std::iter::repeat(1000i16).take(100),
             channels: 1,
@@ -1068,6 +1131,20 @@ mod tests {
         let out: Vec<i16> = src.collect();
         // 1000/32768 * 2 * 32767 ~= 2000
         assert!(out.iter().all(|&s| (1998..=2001).contains(&s)), "got {:?}", &out[..3]);
+    }
+
+    #[test]
+    fn eq_response_is_flat_when_neutral_and_boosts_at_band_center() {
+        let flat = eq_response_db([0.0; 10], [1.0; 10], 0.0, &[60.0, 1000.0, 12000.0], 44100);
+        assert!(flat.iter().all(|&d| d.abs() < 0.05), "flat resp = {flat:?}");
+
+        let mut gains = [0.0; 10];
+        gains[5] = 6.0; // 1 kHz peaking band
+        let resp = eq_response_db(gains, [1.0; 10], 0.0, &[1000.0], 44100);
+        assert!((resp[0] - 6.0).abs() < 0.2, "1kHz boost resp = {resp:?}");
+
+        let pre = eq_response_db([0.0; 10], [1.0; 10], -3.0, &[1000.0], 44100);
+        assert!((pre[0] + 3.0).abs() < 0.05, "preamp resp = {pre:?}");
     }
 
     #[test]

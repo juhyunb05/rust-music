@@ -22,8 +22,8 @@ use crate::subtitles::{
 };
 use egui::{
     Align, Align2, Color32, ColorImage, CornerRadius, FontId, Id, Key, Layout, Pos2, Rect,
-    ResizeDirection, ScrollArea, Sense, Stroke, TextEdit, TextureHandle, TextureOptions, Ui, Vec2,
-    ViewportCommand,
+    ResizeDirection, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, TextureHandle,
+    TextureOptions, Ui, Vec2, ViewportCommand,
 };
 use rand::Rng;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -272,6 +272,7 @@ pub struct MusicPlayerApp {
     confirm_dup_pl: Option<usize>,
     show_settings: bool,
     settings_tab: SettingsTab,
+    show_eq_window: bool,
     confirm_reset_settings: bool,
     pending_resume_track: bool,
 
@@ -338,7 +339,13 @@ impl MusicPlayerApp {
         cc.egui_ctx.set_zoom_factor(config.ui_scale.clamp(0.8, 1.4));
 
         let mut audio = AudioEngine::new(config.volume, Lang::from_code(&config.language));
-        audio.set_dsp(config.eq_enabled, config.eq_gains, config.normalize_volume);
+        audio.set_dsp(
+            config.eq_enabled,
+            config.eq_gains,
+            config.eq_q,
+            config.eq_preamp,
+            config.normalize_volume,
+        );
         #[cfg(target_os = "windows")]
         if let Some(h) = hwnd {
             install_media_key_hook(h, cc.egui_ctx.clone());
@@ -437,6 +444,7 @@ impl MusicPlayerApp {
             show_new_playlist_modal: false,
             show_settings: false,
             settings_tab: SettingsTab::General,
+            show_eq_window: false,
             confirm_reset_settings: false,
             pending_resume_track: startup_resume_track,
             new_playlist_name: String::new(),
@@ -1898,7 +1906,7 @@ impl MusicPlayerApp {
             .len();
         let total_rect = ui.available_rect_before_wrap();
         let inner = total_rect.shrink2(Vec2::new(10.0, 6.0));
-        let bottom_h = 104.0;
+        let bottom_h = 114.0;
         let nav_rect = Rect::from_min_max(
             inner.min,
             Pos2::new(inner.right(), (inner.bottom() - bottom_h).max(inner.top() + 120.0)),
@@ -2098,6 +2106,10 @@ impl MusicPlayerApp {
         );
         bot_ui.set_clip_rect(bot_rect);
         bot_ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+
+        // bottom_up stacks from the bottom edge: the leading spacer lifts the
+        // button row off the clip edge so it never renders half-cut.
+        bot_ui.add_space(10.0);
 
         if self.is_scanning {
             let (scanned, total) = self.scan_progress;
@@ -6278,7 +6290,7 @@ impl MusicPlayerApp {
                             .color(theme.text_primary),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui_kit::icon_button(ui, theme, Icon::Close, false, 26.0, 5.0)
+                        if ui_kit::icon_button(ui, theme, Icon::Close, false, 34.0, 17.0)
                             .on_hover_text(self.tr("btn_close"))
                             .clicked()
                         {
@@ -6502,113 +6514,28 @@ impl MusicPlayerApp {
                                             self.audio.set_dsp(
                                                 self.config.eq_enabled,
                                                 self.config.eq_gains,
+                                                self.config.eq_q,
+                                                self.config.eq_preamp,
                                                 self.config.normalize_volume,
                                             );
                                         }
-                                        if settings_toggle_row(
+
+                                        settings_section_label(
                                             ui,
                                             theme,
-                                            self.tr("settings_equalizer"),
-                                            &mut self.config.eq_enabled,
-                                        ) {
-                                            self.config.save();
-                                            self.audio.set_dsp(
-                                                self.config.eq_enabled,
-                                                self.config.eq_gains,
-                                                self.config.normalize_volume,
-                                            );
-                                        }
-                                        if self.config.eq_enabled {
-                                            let mut eq_changed = false;
-                                            settings_card(ui, theme, |ui| {
-                                                ui.set_min_width(ui.available_width());
-                                                ui.horizontal(|ui| {
-                                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                                    for (name, gains) in crate::audio::EQ_PRESETS {
-                                                        if ui_kit::button(
-                                                            ui,
-                                                            theme,
-                                                            name,
-                                                            None,
-                                                            ButtonVariant::Secondary,
-                                                            24.0,
-                                                        )
-                                                        .clicked()
-                                                        {
-                                                            self.config.eq_gains = gains;
-                                                            eq_changed = true;
-                                                        }
-                                                    }
-                                                });
-                                                ui.add_space(6.0);
-                                                ui.horizontal(|ui| {
-                                                    ui.spacing_mut().item_spacing.x = 8.0;
-                                                    for (i, freq) in
-                                                        crate::audio::EQ_FREQS.iter().enumerate()
-                                                    {
-                                                        ui.vertical(|ui| {
-                                                            ui.set_width(30.0);
-                                                            ui.set_height(130.0);
-                                                            let mut g: f32 = self.config.eq_gains[i];
-                                                            let resp = ui.add(
-                                                                egui::Slider::vertical(
-                                                                    egui::Slider::new(
-                                                                        &mut g,
-                                                                        -12.0..=12.0,
-                                                                    )
-                                                                    .text(""),
-                                                                ),
-                                                            );
-                                                            if resp.changed() {
-                                                                self.config.eq_gains[i] =
-                                                                    (g * 2.0).round() / 2.0;
-                                                            }
-                                                            if resp.drag_stopped() {
-                                                                eq_changed = true;
-                                                            }
-                                                        });
-                                                        ui.vertical(|ui| {
-                                                            ui.add_space(134.0);
-                                                            ui.label(
-                                                                egui::RichText::new(if *freq >= 1000.0 {
-                                                                    format!("{}k", *freq as i32 / 1000)
-                                                                } else {
-                                                                    format!("{freq:.0}")
-                                                                })
-                                                                .size(10.0)
-                                                                .color(theme.text_muted),
-                                                            );
-                                                        });
-                                                    }
-                                                    ui.with_layout(
-                                                        Layout::top_down(Align::Center),
-                                                        |ui| {
-                                                            ui.add_space(48.0);
-                                                            if ui_kit::button(
-                                                                ui,
-                                                                theme,
-                                                                self.tr("settings_eq_reset"),
-                                                                None,
-                                                                ButtonVariant::Secondary,
-                                                                24.0,
-                                                            )
-                                                            .clicked()
-                                                            {
-                                                                self.config.eq_gains = [0.0; 10];
-                                                                eq_changed = true;
-                                                            }
-                                                        },
-                                                    );
-                                                });
-                                            });
-                                            if eq_changed {
-                                                self.config.save();
-                                                self.audio.set_dsp(
-                                                    self.config.eq_enabled,
-                                                    self.config.eq_gains,
-                                                    self.config.normalize_volume,
-                                                );
-                                            }
+                                            self.tr("settings_section_sound"),
+                                        );
+                                        if ui_kit::button(
+                                            ui,
+                                            theme,
+                                            self.tr("settings_eq_open"),
+                                            Some(Icon::Sliders),
+                                            ButtonVariant::Secondary,
+                                            32.0,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.show_eq_window = true;
                                         }
                                     }
                                     SettingsTab::Library => {
@@ -6995,22 +6922,310 @@ impl MusicPlayerApp {
                             });
                         });
                 });
+            });
+    }
+
+    /// Standalone equalizer window (Settings → Playback → "Equalizer Settings"):
+    /// live frequency-response curve, per-band gain + Q faders, preamp and presets.
+    fn draw_eq_window(&mut self, ctx: &egui::Context) {
+        if !self.show_eq_window {
+            return;
+        }
+        let theme = self.theme;
+        let modal_frame = egui::Frame::NONE
+            .fill(theme.bg_surface)
+            .corner_radius(CornerRadius::same(18))
+            .inner_margin(egui::Margin::same(20))
+            .stroke(egui::Stroke::new(1.0_f32, theme.separator))
+            .shadow(egui::epaint::Shadow {
+                offset: [0, 12],
+                blur: 32,
+                spread: 0,
+                color: Color32::from_black_alpha(140),
+            });
+        let mut apply_dsp = false;
+        egui::Window::new("eq_window")
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .fixed_size(Vec2::new(800.0, 620.0))
+            .frame(modal_frame)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 12.0;
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(self.tr("eq_window_title"))
+                            .size(18.0)
+                            .strong()
+                            .color(theme.text_primary),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        if ui_kit::icon_button(ui, theme, Icon::Close, false, 34.0, 17.0)
+                            .on_hover_text(self.tr("btn_close"))
+                            .clicked()
+                        {
+                            self.show_eq_window = false;
+                        }
+                        let mut enabled = self.config.eq_enabled;
+                        if ui_kit::toggle_switch(ui, theme, &mut enabled).clicked() {
+                            self.config.eq_enabled = enabled;
+                            apply_dsp = true;
+                        }
+                        ui.label(settings_row_text(theme, self.tr("eq_enable")));
+                    });
+                });
+
+                ui.label(settings_row_text(theme, self.tr("eq_presets")));
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                    for (name, gains) in crate::audio::EQ_PRESETS {
+                        if ui_kit::button(
+                            ui,
+                            theme,
+                            name,
+                            None,
+                            ButtonVariant::Secondary,
+                            26.0,
+                        )
+                        .clicked()
+                        {
+                            self.config.eq_gains = gains;
+                            apply_dsp = true;
+                        }
+                    }
+                });
+
+                settings_card(ui, theme, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(settings_row_text(theme, self.tr("eq_preamp")));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let mut v = self.config.eq_preamp as f64;
+                            let (resp, changed) =
+                                ui_kit::modern_slider(ui, theme, &mut v, -12.0, 12.0, 200.0);
+                            if changed {
+                                self.config.eq_preamp = v as f32;
+                            }
+                            if resp.drag_stopped() || resp.clicked() {
+                                apply_dsp = true;
+                            }
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{:+.1} dB",
+                                    self.config.eq_preamp
+                                ))
+                                .size(12.0)
+                                .color(theme.text_secondary),
+                            );
+                        });
+                    });
+                });
+
+                // Frequency-response curve (44.1 kHz assumed; per-track rate
+                // differences are negligible on the plot).
+                let (rect, _) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), 130.0),
+                    Sense::hover(),
+                );
+                if ui.is_rect_visible(rect) {
+                    let painter = ui.painter();
+                    painter.rect_filled(rect, CornerRadius::same(10), theme.bg_input);
+                    painter.rect_stroke(
+                        rect,
+                        CornerRadius::same(10),
+                        Stroke::new(1.0_f32, theme.separator),
+                        StrokeKind::Inside,
+                    );
+                    let (db_min, db_max) = (-16.0f32, 16.0f32);
+                    let (f_min, f_max) = (20.0f32, 20_000.0f32);
+                    let y_of = |db: f32| {
+                        rect.bottom()
+                            - (db.clamp(db_min, db_max) - db_min) / (db_max - db_min)
+                                * rect.height()
+                    };
+                    let x_of = |f: f32| {
+                        rect.left()
+                            + (f.clamp(f_min, f_max).log10() - f_min.log10())
+                                / (f_max.log10() - f_min.log10())
+                                * rect.width()
+                    };
+                    let grid = theme.separator.gamma_multiply(0.55);
+                    for db in [-12.0f32, -6.0, 0.0, 6.0, 12.0] {
+                        let y = y_of(db);
+                        painter.hline(
+                            rect.left() + 10.0..=rect.right() - 36.0,
+                            y,
+                            Stroke::new(
+                                1.0_f32,
+                                if db == 0.0 { theme.separator } else { grid },
+                            ),
+                        );
+                        painter.text(
+                            Pos2::new(rect.right() - 32.0, y),
+                            Align2::LEFT_CENTER,
+                            format!("{db:+.0}"),
+                            FontId::proportional(9.5),
+                            theme.text_muted,
+                        );
+                    }
+                    for f in [100.0f32, 1000.0, 10_000.0] {
+                        let x = x_of(f);
+                        painter.vline(
+                            x,
+                            rect.top() + 8.0..=rect.bottom() - 20.0,
+                            Stroke::new(1.0_f32, grid),
+                        );
+                        painter.text(
+                            Pos2::new(x, rect.bottom() - 16.0),
+                            Align2::CENTER_BOTTOM,
+                            if f >= 1000.0 {
+                                format!("{}k", f as i32 / 1000)
+                            } else {
+                                format!("{f:.0}")
+                            },
+                            FontId::proportional(9.5),
+                            theme.text_muted,
+                        );
+                    }
+                    let n = 120;
+                    let freqs: Vec<f32> = (0..n)
+                        .map(|i| f_min * (f_max / f_min).powf(i as f32 / (n - 1) as f32))
+                        .collect();
+                    let resp_db = crate::audio::eq_response_db(
+                        self.config.eq_gains,
+                        self.config.eq_q,
+                        self.config.eq_preamp,
+                        &freqs,
+                        44100,
+                    );
+                    let pts: Vec<Pos2> = freqs
+                        .iter()
+                        .zip(&resp_db)
+                        .map(|(&f, &db)| Pos2::new(x_of(f), y_of(db)))
+                        .collect();
+                    painter.add(egui::Shape::line(
+                        pts,
+                        Stroke::new(2.0_f32, theme.accent),
+                    ));
+                    let band_db = crate::audio::eq_response_db(
+                        self.config.eq_gains,
+                        self.config.eq_q,
+                        self.config.eq_preamp,
+                        &crate::audio::EQ_FREQS,
+                        44100,
+                    );
+                    for (i, &f) in crate::audio::EQ_FREQS.iter().enumerate() {
+                        painter.circle_filled(Pos2::new(x_of(f), y_of(band_db[i])), 3.0, theme.accent);
+                    }
+                }
+
+                // Band faders: gain (left) + bandwidth Q (right) per band.
+                let hint = self.tr("eq_band_hint");
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for (i, freq) in crate::audio::EQ_FREQS.iter().enumerate() {
+                        ui.vertical(|ui| {
+                            ui.set_width(64.0);
+                            ui.horizontal(|ui| {
+                                ui.set_height(160.0);
+                                ui.set_width(36.0);
+                                let mut g = self.config.eq_gains[i];
+                                let g_resp = ui
+                                    .add(egui::Slider::vertical(
+                                        egui::Slider::new(&mut g, -15.0..=15.0).text(""),
+                                    ))
+                                    .on_hover_text(hint);
+                                if g_resp.changed() {
+                                    self.config.eq_gains[i] = g;
+                                }
+                                ui.set_width(26.0);
+                                let mut q = self.config.eq_q[i];
+                                let q_resp = ui
+                                    .add(egui::Slider::vertical(
+                                        egui::Slider::new(&mut q, 0.3..=4.0).text(""),
+                                    ))
+                                    .on_hover_text(hint);
+                                if q_resp.changed() {
+                                    self.config.eq_q[i] = q;
+                                }
+                                if g_resp.secondary_clicked() || q_resp.secondary_clicked() {
+                                    self.config.eq_gains[i] = 0.0;
+                                    self.config.eq_q[i] = 1.0;
+                                    apply_dsp = true;
+                                }
+                                if g_resp.drag_stopped()
+                                    || g_resp.clicked()
+                                    || q_resp.drag_stopped()
+                                    || q_resp.clicked()
+                                {
+                                    apply_dsp = true;
+                                }
+                            });
+                            ui.with_layout(Layout::top_down(Align::Center), |ui| {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{:+.1}",
+                                        self.config.eq_gains[i]
+                                    ))
+                                    .size(10.5)
+                                    .color(theme.text_secondary),
+                                );
+                                ui.label(
+                                    egui::RichText::new(if *freq >= 1000.0 {
+                                        format!("{}k", *freq as i32 / 1000)
+                                    } else {
+                                        format!("{freq:.0}")
+                                    })
+                                    .size(10.5)
+                                    .color(theme.text_muted),
+                                );
+                                ui.label(
+                                    egui::RichText::new(format!("Q {:.2}", self.config.eq_q[i]))
+                                        .size(10.0)
+                                        .color(theme.text_muted),
+                                );
+                            });
+                        });
+                    }
+                });
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui_kit::button(
                         ui,
                         theme,
-                        self.tr("btn_close"),
+                        self.tr("settings_eq_reset"),
                         None,
-                        ButtonVariant::Primary,
-                        30.0,
+                        ButtonVariant::Secondary,
+                        28.0,
                     )
                     .clicked()
                     {
-                        self.show_settings = false;
+                        self.config.eq_gains = [0.0; 10];
+                        self.config.eq_q = [1.0; 10];
+                        self.config.eq_preamp = 0.0;
+                        apply_dsp = true;
                     }
+                    ui.label(
+                        egui::RichText::new(hint)
+                            .size(11.0)
+                            .color(theme.text_muted),
+                    );
                 });
             });
+
+        if apply_dsp {
+            self.config.save();
+            self.audio.set_dsp(
+                self.config.eq_enabled,
+                self.config.eq_gains,
+                self.config.eq_q,
+                self.config.eq_preamp,
+                self.config.normalize_volume,
+            );
+        }
     }
 
     fn draw_new_playlist_modal(&mut self, ctx: &egui::Context) {
@@ -7476,6 +7691,7 @@ impl eframe::App for MusicPlayerApp {
         self.draw_new_playlist_modal(ctx);
         self.draw_confirm_dup_playlist_modal(ctx);
         self.draw_settings_modal(ctx);
+        self.draw_eq_window(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

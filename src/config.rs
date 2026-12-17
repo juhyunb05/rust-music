@@ -69,6 +69,12 @@ pub struct AppConfig {
     pub eq_enabled: bool,
     #[serde(default = "default_eq_gains")]
     pub eq_gains: [f32; 10],
+    /// Per-band bandwidth (Q). 1.0 is the neutral default.
+    #[serde(default = "default_eq_q")]
+    pub eq_q: [f32; 10],
+    /// Global EQ output trim in dB, applied before the band chain.
+    #[serde(default)]
+    pub eq_preamp: f32,
     #[serde(default)]
     pub normalize_volume: bool,
 }
@@ -91,6 +97,10 @@ fn default_lang() -> String {
 
 fn default_eq_gains() -> [f32; 10] {
     [0.0; 10]
+}
+
+fn default_eq_q() -> [f32; 10] {
+    [1.0; 10]
 }
 
 pub fn default_sidebar_width() -> f32 {
@@ -130,6 +140,8 @@ impl Default for AppConfig {
             record_history: true,
             eq_enabled: false,
             eq_gains: default_eq_gains(),
+            eq_q: default_eq_q(),
+            eq_preamp: 0.0,
             normalize_volume: false,
         }
     }
