@@ -4437,7 +4437,7 @@ impl MusicPlayerApp {
         panel_ui.add_space(2.0);
 
         match self.right_panel_tab {
-            RightPanelTab::Lyrics => self.draw_lyrics_body(&mut panel_ui, false),
+            RightPanelTab::Lyrics => self.draw_lyrics_body(&mut panel_ui, false, theme.bg_lyrics),
             RightPanelTab::Metadata => self.draw_metadata_view(&mut panel_ui),
         }
     }
@@ -4478,10 +4478,6 @@ impl MusicPlayerApp {
 
     /// Clean, Immersive Borderless Real-Time Lyrics Panel + Editor + Interactive Tap-to-Sync
     fn draw_lyrics_pane(&mut self, ui: &mut Ui, card: Rect) {
-        let theme = self.theme;
-        ui.painter()
-            .rect_filled(card, CornerRadius::same(12), theme.bg_lyrics);
-
         let inner = card.shrink2(Vec2::new(18.0, 16.0));
         let mut lyr_ui = ui.new_child(
             egui::UiBuilder::new()
@@ -4490,10 +4486,10 @@ impl MusicPlayerApp {
         );
         lyr_ui.set_clip_rect(inner);
         lyr_ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-        self.draw_lyrics_body(&mut lyr_ui, true);
+        self.draw_lyrics_body(&mut lyr_ui, true, self.theme.bg_surface);
     }
 
-    fn draw_lyrics_body(&mut self, ui: &mut Ui, standalone: bool) {
+    fn draw_lyrics_body(&mut self, ui: &mut Ui, standalone: bool, fade_bg: Color32) {
         let theme = self.theme;
         // Real ExtraBold weight for the active lyric (embedded Pretendard).
         let lyric_bold = egui::FontFamily::Name("extra_bold".into());
@@ -5138,8 +5134,8 @@ impl MusicPlayerApp {
                 Pos2::new(scroll_rect.left(), scroll_rect.bottom() - bot_h),
                 Pos2::new(fade_right, fade_bottom),
             );
-            ui_kit::paint_edge_fade(ui.painter(), top_fade, theme.bg_lyrics, true, top_strength);
-            ui_kit::paint_edge_fade(ui.painter(), bot_fade, theme.bg_lyrics, false, bot_strength);
+            ui_kit::paint_edge_fade(ui.painter(), top_fade, fade_bg, true, top_strength);
+            ui_kit::paint_edge_fade(ui.painter(), bot_fade, fade_bg, false, bot_strength);
         }
     }
 
@@ -5154,10 +5150,10 @@ impl MusicPlayerApp {
             .rect_filled(card, CornerRadius::same(12), theme.bg_surface);
 
         let gap = 12.0;
-        let left_w = (card.width() * 0.44).clamp(280.0, 520.0);
+        let pane_w = ((card.width() - gap) * 0.5).max(0.0);
         let left_rect = Rect::from_min_max(
             card.min,
-            Pos2::new(card.left() + left_w, card.bottom()),
+            Pos2::new(card.left() + pane_w, card.bottom()),
         );
         let right_rect = Rect::from_min_max(
             Pos2::new(left_rect.right() + gap, card.top()),
@@ -5173,6 +5169,9 @@ impl MusicPlayerApp {
         );
         left_ui.set_clip_rect(left_inner);
         left_ui.spacing_mut().item_spacing = Vec2::new(8.0, 10.0);
+
+        let mut open_artist: Option<String> = None;
+        let mut open_album: Option<String> = None;
 
         left_ui.horizontal(|ui| {
             if ui_kit::button(
@@ -5194,10 +5193,10 @@ impl MusicPlayerApp {
         let is_playing = self.audio.state() == PlaybackState::Playing;
 
         let art_size = (left_inner.width() - 40.0)
-            .min(left_inner.height() - 180.0)
-            .clamp(160.0, 320.0);
+            .min(left_inner.height() - 270.0)
+            .clamp(140.0, 320.0);
 
-        left_ui.add_space(((left_inner.height() - art_size - 170.0) * 0.35).max(8.0));
+        left_ui.add_space(((left_inner.height() - art_size - 260.0) * 0.30).max(8.0));
         left_ui.vertical_centered(|ui| {
             let (art_rect, _) = ui.allocate_exact_size(Vec2::splat(art_size), Sense::hover());
             if self.album_art.is_some() {
@@ -5232,35 +5231,61 @@ impl MusicPlayerApp {
                     )
                     .wrap(),
                 );
-                let artist_txt = if tr.artist.is_empty() {
-                    self.tr("unknown_artist")
-                } else {
+                let has_artist = !tr.artist.is_empty();
+                let artist_txt = if has_artist {
                     tr.artist.as_str()
+                } else {
+                    self.tr("unknown_artist")
                 };
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(artist_txt)
-                            .size(15.0)
-                            .color(theme.text_secondary),
-                    )
-                    .wrap(),
-                );
-                if !tr.album.is_empty() {
-                    ui.add(
+                let artist_resp = ui
+                    .add(
                         egui::Label::new(
-                            egui::RichText::new(&tr.album)
-                                .size(12.5)
-                                .color(theme.text_muted),
+                            egui::RichText::new(artist_txt)
+                                .size(15.0)
+                                .color(theme.text_secondary),
                         )
-                        .wrap(),
-                    );
+                        .wrap()
+                        .sense(if has_artist { Sense::click() } else { Sense::hover() }),
+                    )
+                    .on_hover_cursor(if has_artist {
+                        egui::CursorIcon::PointingHand
+                    } else {
+                        egui::CursorIcon::Default
+                    });
+                if artist_resp.clicked() && has_artist {
+                    if let Some(name) = Self::split_artists(artist_txt).first() {
+                        open_artist = Some(name.clone());
+                    }
+                }
+                if !tr.album.is_empty() {
+                    let album_lbl = Self::track_album_label(tr, self.lang());
+                    let album_resp = ui
+                        .add(
+                            egui::Label::new(
+                                egui::RichText::new(album_lbl)
+                                    .size(12.5)
+                                    .color(theme.text_muted),
+                            )
+                            .wrap()
+                            .sense(Sense::click()),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if album_resp.clicked() {
+                        open_album = Some(album_lbl.to_string());
+                    }
                 }
 
                 ui.add_space(8.0);
                 let liked = self.is_liked(&tr.path);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
-                    let total_btns_w = 190.0;
+                    let edit_w = ui_kit::measure_button_width(
+                        ui,
+                        self.tr("btn_edit_metadata"),
+                        Some(Icon::Edit),
+                        30.0,
+                    );
+                    let total_btns_w = 32.0 + 10.0 + edit_w + 10.0 + 28.0;
                     ui.add_space(((ui.available_width() - total_btns_w) * 0.5).max(0.0));
                     if ui_kit::icon_button(
                         ui,
@@ -5290,6 +5315,25 @@ impl MusicPlayerApp {
                             self.open_metadata_for_track(ti, true);
                         }
                     }
+
+                    self.draw_add_to_playlist_button(
+                        ui,
+                        theme,
+                        &tr.path,
+                        "expanded_add_to_playlist",
+                    );
+                });
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    self.draw_seek_bar(ui, theme, left_inner.width());
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    let row_w = 40.0 * 5.0 + 12.0 * 4.0;
+                    ui.add_space(((ui.available_width() - row_w) * 0.5).max(0.0));
+                    self.draw_transport_controls(ui, theme, 40.0, 12.0);
                 });
             } else {
                 ui.label(
@@ -5301,16 +5345,202 @@ impl MusicPlayerApp {
             }
         });
 
+        if let Some(name) = open_artist {
+            self.active_view = ActiveView::ArtistDetail(name);
+            self.now_playing_expanded = false;
+            self.rebuild_filter();
+        } else if let Some(name) = open_album {
+            self.active_view = ActiveView::AlbumDetail(name);
+            self.now_playing_expanded = false;
+            self.rebuild_filter();
+        }
+
         // Right Pane: Full-height Lyrics Stage
         self.draw_lyrics_pane(ui, right_rect);
+    }
+
+    fn draw_add_to_playlist_button(
+        &mut self,
+        ui: &mut Ui,
+        theme: Theme,
+        track_path: &Path,
+        id_salt: &str,
+    ) {
+        let pl_resp = ui_kit::icon_button(ui, theme, Icon::Plus, false, 28.0, 14.0)
+            .on_hover_text(self.tr("tip_add_to_pl"));
+        let pl_popup_id = pl_resp.id.with(id_salt);
+        if pl_resp.clicked() {
+            ui.memory_mut(|mem| mem.toggle_popup(pl_popup_id));
+        }
+        let playlists_snapshot: Vec<(usize, String)> = self
+            .playlists
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (i, p.name.clone()))
+            .collect();
+        let mut add_to_pl: Option<usize> = None;
+        let mut open_new_playlist = false;
+        egui::popup::popup_above_or_below_widget(
+            ui,
+            pl_popup_id,
+            &pl_resp,
+            egui::AboveOrBelow::Above,
+            egui::popup::PopupCloseBehavior::CloseOnClickOutside,
+            |pui| {
+                pui.set_min_width(200.0);
+                if playlists_snapshot.is_empty() {
+                    pui.label(self.tr("pl_popup_empty"));
+                } else {
+                    for (pi, pname) in &playlists_snapshot {
+                        if pui.button(pname).clicked() {
+                            add_to_pl = Some(*pi);
+                        }
+                    }
+                }
+                pui.separator();
+                if pui.button(self.tr("menu_new_pl")).clicked() {
+                    open_new_playlist = true;
+                }
+            },
+        );
+        if let Some(pi) = add_to_pl {
+            self.add_track_to_playlist(pi, track_path);
+        }
+        if open_new_playlist {
+            ui.memory_mut(|mem| mem.toggle_popup(pl_popup_id));
+            self.new_playlist_name.clear();
+            self.pending_playlist_track = Some(track_path.to_path_buf());
+            self.show_new_playlist_modal = true;
+        }
+    }
+
+    fn draw_transport_controls(
+        &mut self,
+        ui: &mut Ui,
+        theme: Theme,
+        size: f32,
+        gap: f32,
+    ) {
+        ui.spacing_mut().item_spacing.x = gap;
+        if ui_kit::transport_button(
+            ui,
+            theme,
+            Icon::Shuffle,
+            false,
+            self.config.shuffle,
+            size,
+        )
+        .on_hover_text(self.tr("tip_shuffle"))
+        .clicked()
+        {
+            self.config.shuffle = !self.config.shuffle;
+            self.config.save();
+        }
+
+        if ui_kit::transport_button(ui, theme, Icon::Prev, false, false, size)
+            .on_hover_text(self.tr("tip_prev"))
+            .clicked()
+        {
+            self.play_prev();
+        }
+
+        let play_icon = if self.audio.state() == PlaybackState::Playing {
+            Icon::Pause
+        } else {
+            Icon::Play
+        };
+        if ui_kit::transport_button(ui, theme, play_icon, true, false, size)
+            .on_hover_text(self.tr("tip_play_pause"))
+            .clicked()
+        {
+            self.toggle_play_pause_or_start();
+        }
+
+        if ui_kit::transport_button(ui, theme, Icon::Next, false, false, size)
+            .on_hover_text(self.tr("tip_next"))
+            .clicked()
+        {
+            self.play_next(false);
+        }
+
+        let rep_icon = if self.config.repeat_mode == RepeatMode::One {
+            Icon::RepeatOne
+        } else {
+            Icon::Repeat
+        };
+        let rep_tip = match self.config.repeat_mode {
+            RepeatMode::Off => self.tr("repeat_off"),
+            RepeatMode::All => self.tr("repeat_all"),
+            RepeatMode::One => self.tr("repeat_one"),
+        };
+        if ui_kit::transport_button(
+            ui,
+            theme,
+            rep_icon,
+            false,
+            self.config.repeat_mode != RepeatMode::Off,
+            size,
+        )
+        .on_hover_text(rep_tip)
+        .clicked()
+        {
+            self.config.repeat_mode = match self.config.repeat_mode {
+                RepeatMode::Off => RepeatMode::All,
+                RepeatMode::All => RepeatMode::One,
+                RepeatMode::One => RepeatMode::Off,
+            };
+            self.config.save();
+        }
+    }
+
+    fn draw_seek_bar(&mut self, ui: &mut Ui, theme: Theme, width: f32) {
+        let pos_secs = self.current_position_secs();
+        let total_secs = self.current_total_secs();
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let time_w = 42.0;
+        let slider_w = (width - time_w * 2.0 - 16.0).max(80.0);
+
+        let (el_rect, _) = ui.allocate_exact_size(Vec2::new(time_w, 18.0), Sense::hover());
+        ui.painter().text(
+            Pos2::new(el_rect.right(), el_rect.center().y),
+            Align2::RIGHT_CENTER,
+            format_duration(pos_secs),
+            FontId::proportional(11.0),
+            theme.text_secondary,
+        );
+
+        let mut seek_val = pos_secs;
+        let max_seek = if total_secs > 0.0 { total_secs } else { 1.0 };
+        let (resp, changed) =
+            ui_kit::modern_slider(ui, theme, &mut seek_val, 0.0, max_seek, slider_w);
+        if resp.dragged() {
+            self.is_seeking = true;
+            self.seek_preview_secs = seek_val;
+        } else if resp.drag_stopped() || (resp.clicked() && changed) {
+            self.is_seeking = false;
+            if total_secs > 0.0 {
+                if let Err(e) = self.audio.seek(seek_val) {
+                    self.show_toast(e);
+                }
+            }
+        } else if !resp.is_pointer_button_down_on() {
+            self.is_seeking = false;
+        }
+
+        let (tot_rect, _) = ui.allocate_exact_size(Vec2::new(time_w, 18.0), Sense::hover());
+        ui.painter().text(
+            Pos2::new(tot_rect.left(), tot_rect.center().y),
+            Align2::LEFT_CENTER,
+            format_duration(total_secs),
+            FontId::proportional(11.0),
+            theme.text_muted,
+        );
     }
 
     /// Sleek Bottom Now Playing Bar (Click Left Info Area to Expand Cover + Lyrics)
     fn draw_player_bar(&mut self, ui: &mut Ui, bar_rect: Rect) {
         let theme = self.theme;
         let playing_track = self.playing_track_idx.and_then(|i| self.tracks.get(i)).cloned();
-        let pos_secs = self.current_position_secs();
-        let total_secs = self.current_total_secs();
 
         ui.painter().rect_filled(bar_rect, CornerRadius::ZERO, theme.bg_shell);
 
@@ -5443,52 +5673,12 @@ impl MusicPlayerApp {
             {
                 self.toggle_like(&tr.path);
             }
-            let pl_resp = ui_kit::icon_button(&mut heart_ui, theme, Icon::Plus, false, 28.0, 14.0)
-                .on_hover_text(self.tr("tip_add_to_pl"));
-            let pl_popup_id = pl_resp.id.with("player_add_to_playlist");
-            if pl_resp.clicked() {
-                heart_ui.memory_mut(|mem| mem.toggle_popup(pl_popup_id));
-            }
-            let playlists_snapshot: Vec<(usize, String)> = self
-                .playlists
-                .iter()
-                .enumerate()
-                .map(|(i, p)| (i, p.name.clone()))
-                .collect();
-            let mut add_to_pl: Option<(usize, PathBuf)> = None;
-            let mut open_new_playlist = false;
-            egui::popup::popup_above_or_below_widget(
-                &heart_ui,
-                pl_popup_id,
-                &pl_resp,
-                egui::AboveOrBelow::Above,
-                egui::popup::PopupCloseBehavior::CloseOnClickOutside,
-                |pui| {
-                    pui.set_min_width(200.0);
-                    if playlists_snapshot.is_empty() {
-                        pui.label(self.tr("pl_popup_empty"));
-                    } else {
-                        for (pi, pname) in &playlists_snapshot {
-                            if pui.button(pname).clicked() {
-                                add_to_pl = Some((*pi, tr.path.clone()));
-                            }
-                        }
-                    }
-                    pui.separator();
-                    if pui.button(self.tr("menu_new_pl")).clicked() {
-                        open_new_playlist = true;
-                    }
-                },
+            self.draw_add_to_playlist_button(
+                &mut heart_ui,
+                theme,
+                &tr.path,
+                "player_add_to_playlist",
             );
-            if let Some((pi, tp)) = add_to_pl {
-                self.add_track_to_playlist(pi, &tp);
-            }
-            if open_new_playlist {
-                heart_ui.memory_mut(|mem| mem.toggle_popup(pl_popup_id));
-                self.new_playlist_name.clear();
-                self.pending_playlist_track = Some(tr.path.clone());
-                self.show_new_playlist_modal = true;
-            }
         }
 
         // Center: Transport Icons + Accurate Non-Clipping Scrubber
@@ -5508,118 +5698,11 @@ impl MusicPlayerApp {
                 let row_w = 40.0 * 5.0 + 12.0 * 4.0;
                 let pad_left = ((center_w - row_w) * 0.5).max(0.0);
                 ui.add_space(pad_left);
-
-                if ui_kit::transport_button(
-                    ui,
-                    theme,
-                    Icon::Shuffle,
-                    false,
-                    self.config.shuffle,
-                    40.0,
-                )
-                .on_hover_text(self.tr("tip_shuffle"))
-                .clicked()
-                {
-                    self.config.shuffle = !self.config.shuffle;
-                    self.config.save();
-                }
-
-                if ui_kit::transport_button(ui, theme, Icon::Prev, false, false, 40.0)
-                    .on_hover_text(self.tr("tip_prev"))
-                    .clicked()
-                {
-                    self.play_prev();
-                }
-
-                let play_icon = if self.audio.state() == PlaybackState::Playing {
-                    Icon::Pause
-                } else {
-                    Icon::Play
-                };
-                if ui_kit::transport_button(ui, theme, play_icon, true, false, 40.0)
-                    .on_hover_text(self.tr("tip_play_pause"))
-                    .clicked()
-                {
-                    self.toggle_play_pause_or_start();
-                }
-
-                if ui_kit::transport_button(ui, theme, Icon::Next, false, false, 40.0)
-                    .on_hover_text(self.tr("tip_next"))
-                    .clicked()
-                {
-                    self.play_next(false);
-                }
-
-                let rep_icon = if self.config.repeat_mode == RepeatMode::One {
-                    Icon::RepeatOne
-                } else {
-                    Icon::Repeat
-                };
-                let rep_tip = match self.config.repeat_mode {
-                    RepeatMode::Off => self.tr("repeat_off"),
-                    RepeatMode::All => self.tr("repeat_all"),
-                    RepeatMode::One => self.tr("repeat_one"),
-                };
-                if ui_kit::transport_button(
-                    ui,
-                    theme,
-                    rep_icon,
-                    false,
-                    self.config.repeat_mode != RepeatMode::Off,
-                    40.0,
-                )
-                .on_hover_text(rep_tip)
-                .clicked()
-                {
-                    self.config.repeat_mode = match self.config.repeat_mode {
-                        RepeatMode::Off => RepeatMode::All,
-                        RepeatMode::All => RepeatMode::One,
-                        RepeatMode::One => RepeatMode::Off,
-                    };
-                    self.config.save();
-                }
+                self.draw_transport_controls(ui, theme, 40.0, 12.0);
             });
 
             center_ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                let time_w = 42.0;
-                let slider_w = (center_w - time_w * 2.0 - 16.0).max(80.0);
-
-                let (el_rect, _) = ui.allocate_exact_size(Vec2::new(time_w, 18.0), Sense::hover());
-                ui.painter().text(
-                    Pos2::new(el_rect.right(), el_rect.center().y),
-                    Align2::RIGHT_CENTER,
-                    format_duration(pos_secs),
-                    FontId::proportional(11.0),
-                    theme.text_secondary,
-                );
-
-                let mut seek_val = pos_secs;
-                let max_seek = if total_secs > 0.0 { total_secs } else { 1.0 };
-                let (resp, changed) =
-                    ui_kit::modern_slider(ui, theme, &mut seek_val, 0.0, max_seek, slider_w);
-                if resp.dragged() {
-                    self.is_seeking = true;
-                    self.seek_preview_secs = seek_val;
-                } else if resp.drag_stopped() || (resp.clicked() && changed) {
-                    self.is_seeking = false;
-                    if total_secs > 0.0 {
-                        if let Err(e) = self.audio.seek(seek_val) {
-                            self.show_toast(e);
-                        }
-                    }
-                } else if !resp.is_pointer_button_down_on() {
-                    self.is_seeking = false;
-                }
-
-                let (tot_rect, _) = ui.allocate_exact_size(Vec2::new(time_w, 18.0), Sense::hover());
-                ui.painter().text(
-                    Pos2::new(tot_rect.left(), tot_rect.center().y),
-                    Align2::LEFT_CENTER,
-                    format_duration(total_secs),
-                    FontId::proportional(11.0),
-                    theme.text_muted,
-                );
+                self.draw_seek_bar(ui, theme, center_w);
             });
         }
 
@@ -5901,7 +5984,7 @@ impl eframe::App for MusicPlayerApp {
         egui::CentralPanel::default().frame(panel_frame).show(ctx, |ui| {
             let screen = ctx.screen_rect();
             let titlebar_h = 46.0;
-            let player_h = 84.0;
+            let player_h = if self.now_playing_expanded { 0.0 } else { 84.0 };
 
             let titlebar_rect = Rect::from_min_max(
                 screen.min,
@@ -6050,8 +6133,10 @@ impl eframe::App for MusicPlayerApp {
                 }
             }
 
-            // 3. Sleek Bottom Now Playing Bar
-            self.draw_player_bar(ui, player_rect);
+            // 3. Sleek Bottom Now Playing Bar (hidden while expanded view is open)
+            if !self.now_playing_expanded {
+                self.draw_player_bar(ui, player_rect);
+            }
         });
 
         self.draw_toast(ctx);
