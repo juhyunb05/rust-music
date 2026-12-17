@@ -1959,6 +1959,18 @@ impl MusicPlayerApp {
         let theme = self.theme;
         let sub_count = self.tracks.iter().filter(|t| t.has_subtitles()).count();
         let liked_count = self.config.liked_paths.len();
+        let album_count = self
+            .tracks
+            .iter()
+            .map(|t| Self::track_album_label(t, self.lang()))
+            .collect::<std::collections::HashSet<_>>()
+            .len();
+        let artist_count = self
+            .tracks
+            .iter()
+            .flat_map(|t| Self::split_artists(Self::track_artist_label(t, self.lang())))
+            .collect::<std::collections::HashSet<_>>()
+            .len();
         let total_rect = ui.available_rect_before_wrap();
         let inner = total_rect.shrink2(Vec2::new(10.0, 6.0));
         let bottom_h = 104.0;
@@ -2018,7 +2030,7 @@ impl MusicPlayerApp {
                     theme,
                     Icon::Album,
                     self.tr("nav_albums"),
-                    None,
+                    Some(album_count.to_string()),
                     matches!(self.active_view, ActiveView::Albums | ActiveView::AlbumDetail(_)),
                 )
                 .clicked()
@@ -2032,7 +2044,7 @@ impl MusicPlayerApp {
                     theme,
                     Icon::Artist,
                     self.tr("nav_artists"),
-                    None,
+                    Some(artist_count.to_string()),
                     matches!(self.active_view, ActiveView::Artists | ActiveView::ArtistDetail(_)),
                 )
                 .clicked()
