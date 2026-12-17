@@ -294,7 +294,7 @@ impl MusicPlayerApp {
             search_query: String::new(),
             last_search_query: String::new(),
             last_view_for_filter: ActiveView::AllSongs,
-            sort_col: SortColumn::Artist,
+            sort_col: SortColumn::Title,
             sort_asc: true,
             selected_track_idx: None,
             playing_track_idx: None,
