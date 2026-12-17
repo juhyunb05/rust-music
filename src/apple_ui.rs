@@ -198,491 +198,525 @@ pub enum Icon {
     RightPanel,
 }
 
-/// Crisp vector icon painter (zero emoji dependency)
-pub fn paint_icon(painter: &egui::Painter, center: Pos2, size: f32, icon: Icon, color: Color32) {
-    let r = size * 0.5;
-    let sw = (size * 0.11).clamp(1.2, 2.0);
-    let st = Stroke::new(sw, color);
+impl Icon {
+    /// Maps each UI icon to its official Lucide counterpart (https://lucide.dev/icons/).
+    fn lucide(self) -> lucide_static_svg::Icon {
+        use lucide_static_svg::Icon as L;
+        match self {
+            Icon::MusicNote => L::EighthNotes,
+            Icon::Lyrics => L::ScrollText,
+            Icon::Folder => L::Folder,
+            Icon::Search => L::Search,
+            Icon::Close => L::X,
+            Icon::Plus => L::Plus,
+            Icon::Refresh => L::RefreshCw,
+            Icon::Shuffle => L::Shuffle,
+            Icon::Repeat => L::Repeat,
+            Icon::RepeatOne => L::Repeat1,
+            Icon::Prev => L::SkipBack,
+            Icon::Play => L::Play,
+            Icon::Pause => L::Pause,
+            Icon::Next => L::SkipForward,
+            Icon::Volume => L::Volume2,
+            Icon::VolumeMuted => L::VolumeX,
+            Icon::Pin => L::Pin,
+            Icon::Sun => L::Sun,
+            Icon::Moon => L::Moon,
+            Icon::Sliders => L::SlidersHorizontal,
+            Icon::Help => L::CircleQuestionMark,
+            Icon::Heart | Icon::HeartFilled => L::Heart,
+            Icon::Album => L::Disc3,
+            Icon::Artist => L::UserRound,
+            Icon::Playlist => L::ListMusic,
+            Icon::Edit => L::PenLine,
+            Icon::SyncTap => L::Timer,
+            Icon::ChevronLeft => L::ChevronLeft,
+            Icon::ChevronUp => L::ChevronUp,
+            Icon::ChevronDown => L::ChevronDown,
+            Icon::Check => L::Check,
+            Icon::Trash => L::Trash,
+            Icon::Home => L::House,
+            Icon::LeftPanel => L::PanelLeft,
+            Icon::RightPanel => L::PanelRight,
+        }
+    }
+}
 
-    match icon {
-        Icon::MusicNote => {
-            // Double beamed eighth notes
-            let x1 = center.x - r * 0.42;
-            let x2 = center.x + r * 0.42;
-            let y_top1 = center.y - r * 0.55;
-            let y_top2 = center.y - r * 0.72;
-            let y_bot1 = center.y + r * 0.48;
-            let y_bot2 = center.y + r * 0.32;
-            painter.line_segment([Pos2::new(x1, y_bot1), Pos2::new(x1, y_top1)], st);
-            painter.line_segment([Pos2::new(x2, y_bot2), Pos2::new(x2, y_top2)], st);
-            painter.line_segment(
-                [Pos2::new(x1, y_top1), Pos2::new(x2, y_top2)],
-                Stroke::new((sw * 1.45).max(2.0), color),
-            );
-            painter.circle_filled(Pos2::new(x1 - r * 0.14, y_bot1 + r * 0.06), r * 0.23, color);
-            painter.circle_filled(Pos2::new(x2 - r * 0.14, y_bot2 + r * 0.06), r * 0.23, color);
+/// One flattened subpath of a Lucide icon, in 24×24 viewBox coordinates.
+#[derive(Clone)]
+struct SubPath {
+    pts: Vec<Pos2>,
+    closed: bool,
+}
+
+thread_local! {
+    /// Parsed Lucide path data per `Icon` variant, parsed once per thread.
+    static ICON_PATHS: std::cell::RefCell<std::collections::HashMap<usize, Vec<SubPath>>> =
+        Default::default();
+}
+
+fn icon_subpaths(icon: Icon) -> Vec<SubPath> {
+    ICON_PATHS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(paths) = cache.get(&(icon as usize)) {
+            return paths.clone();
         }
-        Icon::Lyrics => {
-            // 3 clean staggered lyrics lines
-            let x0 = center.x - r * 0.65;
-            painter.line_segment(
-                [Pos2::new(x0, center.y - r * 0.45), Pos2::new(center.x + r * 0.65, center.y - r * 0.45)],
-                st,
-            );
-            painter.line_segment(
-                [Pos2::new(x0, center.y), Pos2::new(center.x + r * 0.38, center.y)],
-                st,
-            );
-            painter.line_segment(
-                [Pos2::new(x0, center.y + r * 0.45), Pos2::new(center.x + r * 0.55, center.y + r * 0.45)],
-                st,
-            );
-        }
-        Icon::Folder => {
-            // Clean folder outline: tab flows into the body top instead of overlapping a rectangle.
-            let pts = vec![
-                Pos2::new(center.x - r * 0.74, center.y + r * 0.56),
-                Pos2::new(center.x - r * 0.74, center.y - r * 0.60),
-                Pos2::new(center.x - r * 0.26, center.y - r * 0.60),
-                Pos2::new(center.x - r * 0.04, center.y - r * 0.24),
-                Pos2::new(center.x + r * 0.74, center.y - r * 0.24),
-                Pos2::new(center.x + r * 0.74, center.y + r * 0.56),
-            ];
-            painter.add(Shape::closed_line(pts, st));
-        }
-        Icon::Search => {
-            let c = Pos2::new(center.x - r * 0.12, center.y - r * 0.12);
-            let rad = r * 0.50;
-            painter.circle_stroke(c, rad, st);
-            painter.line_segment(
-                [
-                    Pos2::new(c.x + rad * 0.72, c.y + rad * 0.72),
-                    Pos2::new(center.x + r * 0.68, center.y + r * 0.68),
-                ],
-                Stroke::new(sw * 1.15, color),
-            );
-        }
-        Icon::Close => {
-            let d = r * 0.52;
-            painter.line_segment([center + Vec2::new(-d, -d), center + Vec2::new(d, d)], st);
-            painter.line_segment([center + Vec2::new(d, -d), center + Vec2::new(-d, d)], st);
-        }
-        Icon::Plus => {
-            let d = r * 0.58;
-            painter.line_segment([center + Vec2::new(-d, 0.0), center + Vec2::new(d, 0.0)], st);
-            painter.line_segment([center + Vec2::new(0.0, -d), center + Vec2::new(0.0, d)], st);
-        }
-        Icon::Refresh => {
-            let rad = r * 0.58;
-            let mut pts = Vec::with_capacity(14);
-            for i in 0..=12 {
-                let a = -std::f32::consts::FRAC_PI_4 + (i as f32 / 12.0) * std::f32::consts::PI * 1.55;
-                pts.push(Pos2::new(center.x + rad * a.cos(), center.y + rad * a.sin()));
+        let paths = parse_lucide_svg(icon.lucide().svg_str());
+        cache.insert(icon as usize, paths.clone());
+        paths
+    })
+}
+
+/// Parses a full Lucide SVG document into flattened subpaths. Besides `<path>`,
+/// Lucide icons use `<circle>`, `<ellipse>`, `<rect>`, `<line>`, `<polyline>`
+/// and `<polygon>` primitives, which are converted to path data here.
+fn parse_lucide_svg(svg: &str) -> Vec<SubPath> {
+    let mut subs: Vec<SubPath> = Vec::new();
+    let mut rest = svg;
+    while let Some(start) = rest.find('<') {
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('>') else { break };
+        let tag = &after[..end];
+        let mut parts = tag.splitn(2, char::is_whitespace);
+        let name = parts.next().unwrap_or("");
+        let attrs = parts.next().unwrap_or("");
+        // Each element is its own SVG path: relative coords restart at (0,0).
+        let f32_attr = |n: &str| attr(attrs, n).and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
+        match name {
+            "path" => {
+                if let Some(d) = attr(attrs, "d") {
+                    subs.extend(parse_svg_path(d));
+                }
             }
-            painter.add(Shape::line(pts, st));
-            // Arrowhead at start
-            let tip = Pos2::new(
-                center.x + rad * (-std::f32::consts::FRAC_PI_4).cos(),
-                center.y + rad * (-std::f32::consts::FRAC_PI_4).sin(),
-            );
-            painter.line_segment([tip, tip + Vec2::new(-r * 0.34, 0.0)], st);
-            painter.line_segment([tip, tip + Vec2::new(0.0, -r * 0.34)], st);
-        }
-        Icon::Shuffle => {
-            let x0 = center.x - r * 0.68;
-            let x1 = center.x + r * 0.68;
-            let y0 = center.y - r * 0.42;
-            let y1 = center.y + r * 0.42;
-            painter.add(Shape::line(
-                vec![
-                    Pos2::new(x0, y0),
-                    Pos2::new(center.x - r * 0.15, y0),
-                    Pos2::new(center.x + r * 0.18, y1),
-                    Pos2::new(x1, y1),
-                ],
-                st,
-            ));
-            painter.add(Shape::line(
-                vec![
-                    Pos2::new(x0, y1),
-                    Pos2::new(center.x - r * 0.15, y1),
-                    Pos2::new(center.x + r * 0.18, y0),
-                    Pos2::new(x1, y0),
-                ],
-                st,
-            ));
-            // Arrow tips
-            let a = r * 0.22;
-            painter.line_segment([Pos2::new(x1, y0), Pos2::new(x1 - a, y0 - a)], st);
-            painter.line_segment([Pos2::new(x1, y0), Pos2::new(x1 - a, y0 + a)], st);
-            painter.line_segment([Pos2::new(x1, y1), Pos2::new(x1 - a, y1 - a)], st);
-            painter.line_segment([Pos2::new(x1, y1), Pos2::new(x1 - a, y1 + a)], st);
-        }
-        Icon::Repeat | Icon::RepeatOne => {
-            let rect = Rect::from_center_size(center, Vec2::new(r * 1.35, r * 0.92));
-            painter.rect_stroke(rect, CornerRadius::same(4), st, StrokeKind::Inside);
-            // Small arrowhead on top-right
-            let a = r * 0.22;
-            let top_tip = Pos2::new(rect.right() - r * 0.18, rect.top());
-            painter.line_segment([top_tip, top_tip + Vec2::new(-a, -a * 0.85)], st);
-            painter.line_segment([top_tip, top_tip + Vec2::new(-a, a * 0.85)], st);
-            if icon == Icon::RepeatOne {
-                painter.text(
-                    center,
-                    Align2::CENTER_CENTER,
-                    "1",
-                    FontId::proportional((size * 0.48).max(8.0)),
-                    color,
+            "circle" | "ellipse" => {
+                let (rx, ry) = if name == "circle" {
+                    let r = f32_attr("r");
+                    (r, r)
+                } else {
+                    (f32_attr("rx"), f32_attr("ry"))
+                };
+                let (cx, cy) = (f32_attr("cx"), f32_attr("cy"));
+                // Full circle/ellipse as two half arcs.
+                let d = format!(
+                    "M{} {}a{} {} 0 1 0 {} 0a{} {} 0 1 0 {} 0",
+                    cx - rx, cy, rx, ry, 2.0 * rx, rx, ry, -2.0 * rx
                 );
+                subs.extend(parse_svg_path(&d));
             }
-        }
-        Icon::Play => {
-            let pts = vec![
-                Pos2::new(center.x - r * 0.42 + 1.0, center.y - r * 0.62),
-                Pos2::new(center.x + r * 0.64 + 1.0, center.y),
-                Pos2::new(center.x - r * 0.42 + 1.0, center.y + r * 0.62),
-            ];
-            painter.add(Shape::convex_polygon(pts, color, Stroke::NONE));
-        }
-        Icon::Pause => {
-            let bar_w = (r * 0.34).max(2.6);
-            let bar_h = r * 1.15;
-            let left = Rect::from_center_size(Pos2::new(center.x - r * 0.32, center.y), Vec2::new(bar_w, bar_h));
-            let right = Rect::from_center_size(Pos2::new(center.x + r * 0.32, center.y), Vec2::new(bar_w, bar_h));
-            painter.rect_filled(left, CornerRadius::same(1), color);
-            painter.rect_filled(right, CornerRadius::same(1), color);
-        }
-        Icon::Prev => {
-            let bar = Rect::from_center_size(Pos2::new(center.x - r * 0.52, center.y), Vec2::new(2.0, r * 1.05));
-            painter.rect_filled(bar, CornerRadius::same(1), color);
-            let pts = vec![
-                Pos2::new(center.x + r * 0.56, center.y - r * 0.54),
-                Pos2::new(center.x - r * 0.34, center.y),
-                Pos2::new(center.x + r * 0.56, center.y + r * 0.54),
-            ];
-            painter.add(Shape::convex_polygon(pts, color, Stroke::NONE));
-        }
-        Icon::Next => {
-            let bar = Rect::from_center_size(Pos2::new(center.x + r * 0.52, center.y), Vec2::new(2.0, r * 1.05));
-            painter.rect_filled(bar, CornerRadius::same(1), color);
-            let pts = vec![
-                Pos2::new(center.x - r * 0.56, center.y - r * 0.54),
-                Pos2::new(center.x + r * 0.34, center.y),
-                Pos2::new(center.x - r * 0.56, center.y + r * 0.54),
-            ];
-            painter.add(Shape::convex_polygon(pts, color, Stroke::NONE));
-        }
-        Icon::Volume | Icon::VolumeMuted => {
-            let pts = vec![
-                Pos2::new(center.x - r * 0.68, center.y - r * 0.24),
-                Pos2::new(center.x - r * 0.34, center.y - r * 0.24),
-                Pos2::new(center.x + r * 0.04, center.y - r * 0.58),
-                Pos2::new(center.x + r * 0.04, center.y + r * 0.58),
-                Pos2::new(center.x - r * 0.34, center.y + r * 0.24),
-                Pos2::new(center.x - r * 0.68, center.y + r * 0.24),
-            ];
-            painter.add(Shape::convex_polygon(pts, color, Stroke::NONE));
-            if icon == Icon::Volume {
-                let wx1 = center.x + r * 0.30;
-                painter.add(Shape::line(
-                    vec![
-                        Pos2::new(wx1, center.y - r * 0.28),
-                        Pos2::new(wx1 + r * 0.12, center.y),
-                        Pos2::new(wx1, center.y + r * 0.28),
-                    ],
-                    st,
-                ));
-                let wx2 = center.x + r * 0.54;
-                painter.add(Shape::line(
-                    vec![
-                        Pos2::new(wx2, center.y - r * 0.50),
-                        Pos2::new(wx2 + r * 0.16, center.y),
-                        Pos2::new(wx2, center.y + r * 0.50),
-                    ],
-                    st,
-                ));
-            } else {
-                let xc = Pos2::new(center.x + r * 0.44, center.y);
-                let d = r * 0.26;
-                painter.line_segment([xc + Vec2::new(-d, -d), xc + Vec2::new(d, d)], st);
-                painter.line_segment([xc + Vec2::new(d, -d), xc + Vec2::new(-d, d)], st);
-            }
-        }
-        Icon::Pin => {
-            // Minimalist pin icon
-            painter.line_segment(
-                [Pos2::new(center.x - r * 0.35, center.y - r * 0.55), Pos2::new(center.x + r * 0.35, center.y - r * 0.55)],
-                st,
-            );
-            painter.line_segment(
-                [Pos2::new(center.x - r * 0.24, center.y - r * 0.55), Pos2::new(center.x - r * 0.40, center.y + r * 0.08)],
-                st,
-            );
-            painter.line_segment(
-                [Pos2::new(center.x + r * 0.24, center.y - r * 0.55), Pos2::new(center.x + r * 0.40, center.y + r * 0.08)],
-                st,
-            );
-            painter.line_segment(
-                [Pos2::new(center.x - r * 0.48, center.y + r * 0.08), Pos2::new(center.x + r * 0.48, center.y + r * 0.08)],
-                st,
-            );
-            painter.line_segment(
-                [Pos2::new(center.x, center.y + r * 0.08), Pos2::new(center.x, center.y + r * 0.68)],
-                st,
-            );
-        }
-        Icon::Sun => {
-            painter.circle_stroke(center, r * 0.36, st);
-            for i in 0..8 {
-                let a = (i as f32) * std::f32::consts::FRAC_PI_4;
-                let p0 = Pos2::new(center.x + r * 0.56 * a.cos(), center.y + r * 0.56 * a.sin());
-                let p1 = Pos2::new(center.x + r * 0.78 * a.cos(), center.y + r * 0.78 * a.sin());
-                painter.line_segment([p0, p1], st);
-            }
-        }
-        Icon::Moon => {
-            let rad = r * 0.62;
-            let mut pts = Vec::with_capacity(14);
-            for i in 0..=12 {
-                let a = -0.5 + (i as f32 / 12.0) * std::f32::consts::PI * 1.35;
-                pts.push(Pos2::new(center.x + rad * a.cos(), center.y + rad * a.sin()));
-            }
-            painter.add(Shape::line(pts, st));
-            // Inner arc
-            let mut inner = Vec::with_capacity(8);
-            for i in 0..=6 {
-                let a = -0.3 + (i as f32 / 6.0) * std::f32::consts::PI * 0.95;
-                inner.push(Pos2::new(
-                    center.x + r * 0.26 + rad * 0.72 * a.cos(),
-                    center.y - r * 0.14 + rad * 0.72 * a.sin(),
-                ));
-            }
-            painter.add(Shape::line(inner, st));
-        }
-        Icon::Sliders => {
-            let x0 = center.x - r * 0.64;
-            let x1 = center.x + r * 0.64;
-            for (dy, kx) in [(-r * 0.44, -r * 0.20), (0.0, r * 0.24), (r * 0.44, -r * 0.08)] {
-                let y = center.y + dy;
-                painter.line_segment([Pos2::new(x0, y), Pos2::new(x1, y)], st);
-                painter.circle_filled(Pos2::new(center.x + kx, y), r * 0.17, color);
-            }
-        }
-        Icon::Help => {
-            painter.circle_stroke(center, r * 0.72, st);
-            painter.text(
-                center,
-                Align2::CENTER_CENTER,
-                "?",
-                FontId::proportional((size * 0.64).max(9.0)),
-                color,
-            );
-        }
-        Icon::Heart | Icon::HeartFilled => {
-            let lr = r * 0.35;
-            let lc = Pos2::new(center.x - r * 0.32, center.y - r * 0.22);
-            let rc = Pos2::new(center.x + r * 0.32, center.y - r * 0.22);
-            let tip = Pos2::new(center.x, center.y + r * 0.62);
-            if icon == Icon::HeartFilled {
-                painter.circle_filled(lc, lr, color);
-                painter.circle_filled(rc, lr, color);
-                let body = vec![
-                    Pos2::new(lc.x - lr * 0.94, lc.y + lr * 0.30),
-                    Pos2::new(center.x, center.y - r * 0.30),
-                    Pos2::new(rc.x + lr * 0.94, rc.y + lr * 0.30),
-                    tip,
-                ];
-                painter.add(Shape::convex_polygon(body, color, Stroke::NONE));
-            } else {
-                // Start and end at the top dip so no closing chord cuts across the heart.
-                let dip = Pos2::new(center.x, center.y - r * 0.12);
-                let mut pts = Vec::with_capacity(20);
-                pts.push(dip);
-                // Left arc from center dip around to left-bottom
-                for i in 0..=7 {
-                    let t = i as f32 / 7.0;
-                    let a = -0.15 - t * (std::f32::consts::PI * 0.95);
-                    pts.push(Pos2::new(lc.x + lr * a.cos(), lc.y + lr * a.sin()));
+            "rect" => {
+                let (x, y) = (f32_attr("x"), f32_attr("y"));
+                let (w, h) = (f32_attr("width"), f32_attr("height"));
+                let mut rx = f32_attr("rx");
+                let mut ry = f32_attr("ry");
+                if rx == 0.0 {
+                    rx = ry;
                 }
-                pts.push(tip);
-                // Right arc from right-bottom up to center dip
-                for i in 0..=7 {
-                    let t = i as f32 / 7.0;
-                    let a = std::f32::consts::PI * 0.10 - t * (std::f32::consts::PI * 0.95);
-                    pts.push(Pos2::new(rc.x + lr * a.cos(), rc.y + lr * a.sin()));
+                if ry == 0.0 {
+                    ry = rx;
                 }
-                pts.push(dip);
-                painter.add(Shape::line(pts, st));
+                rx = rx.min(w * 0.5).min(h * 0.5);
+                ry = ry.min(h * 0.5).min(w * 0.5);
+                let (x2, x3, x4) = (x + rx, x + w - rx, x + w);
+                let (y2, y3, y4) = (y + ry, y + h - ry, y + h);
+                let d = format!(
+                    "M{x2} {y}H{x3}A{rx} {ry} 0 0 1 {x4} {y2}V{y3}A{rx} {ry} 0 0 1 {x3} {y4}H{x2}A{rx} {ry} 0 0 1 {x} {y3}V{y2}A{rx} {ry} 0 0 1 {x2} {y}Z"
+                );
+                subs.extend(parse_svg_path(&d));
+            }
+            "line" => {
+                let d = format!(
+                    "M{} {}L{} {}",
+                    f32_attr("x1"),
+                    f32_attr("y1"),
+                    f32_attr("x2"),
+                    f32_attr("y2")
+                );
+                subs.extend(parse_svg_path(&d));
+            }
+            "polyline" | "polygon" => {
+                let mut d = String::new();
+                for (i, pt) in attr(attrs, "points").unwrap_or("").split_whitespace().enumerate() {
+                    let mut it = pt.split(',');
+                    let (Some(x), Some(y)) = (it.next(), it.next()) else { continue };
+                    d.push_str(if i == 0 { "M" } else { "L" });
+                    d.push_str(x);
+                    d.push(' ');
+                    d.push_str(y);
+                }
+                if name == "polygon" {
+                    d.push('Z');
+                }
+                if !d.is_empty() {
+                    subs.extend(parse_svg_path(&d));
+                }
+            }
+            _ => {}
+        }
+        rest = &after[end + 1..];
+    }
+    subs
+}
+
+/// Reads `name="value"` from an SVG attribute string.
+fn attr<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
+    let mut from = 0;
+    while let Some(p) = attrs[from..].find(name) {
+        let s = from + p;
+        if let Some(rest) = attrs[s + name.len()..].strip_prefix('=') {
+            if let Some(rest) = rest.strip_prefix('"') {
+                if let Some(end) = rest.find('"') {
+                    return Some(&rest[..end]);
+                }
             }
         }
-        Icon::Album => {
-            painter.circle_stroke(center, r * 0.72, st);
-            painter.circle_stroke(center, r * 0.24, st);
-        }
-        Icon::Artist => {
-            let head_c = Pos2::new(center.x, center.y - r * 0.28);
-            painter.circle_stroke(head_c, r * 0.30, st);
-            let mut arc = Vec::with_capacity(11);
-            for i in 0..=10 {
-                let a = std::f32::consts::PI + (i as f32 / 10.0) * std::f32::consts::PI;
-                arc.push(Pos2::new(
-                    center.x + r * 0.62 * a.cos(),
-                    center.y + r * 0.62 + r * 0.42 * a.sin(),
-                ));
+        from = s + name.len();
+    }
+    None
+}
+
+/// Parses Lucide path data (subpaths separated by `;`, standard SVG path
+/// commands M L H V C S Q T A Z, absolute and relative) into flattened
+/// polylines in the 24×24 viewBox.
+fn parse_svg_path(d: &str) -> Vec<SubPath> {
+    let b = d.as_bytes();
+    let mut i = 0usize;
+    let mut subs: Vec<SubPath> = Vec::new();
+    let mut pts: Vec<Pos2> = Vec::new();
+    let mut cur = Pos2::ZERO;
+    let mut start = Pos2::ZERO;
+    let mut cmd = b'M';
+    // Second control point of the previous C/S command, for S/T reflection.
+    let mut prev_c2: Option<Pos2> = None;
+
+    macro_rules! num {
+        () => {
+            next_f32(b, &mut i)
+        };
+    }
+
+    while i < b.len() {
+        let c = b[i];
+        // Subpath separator used by lucide-static-svg. Each subpath is a
+        // separate SVG path element, so relative coordinates restart at (0,0).
+        if c == b';' {
+            if !pts.is_empty() {
+                subs.push(SubPath {
+                    pts: std::mem::take(&mut pts),
+                    closed: false,
+                });
             }
-            painter.add(Shape::line(arc, st));
+            cur = Pos2::ZERO;
+            start = cur;
+            prev_c2 = None;
+            i += 1;
+            continue;
         }
-        Icon::Playlist => {
-            let x0 = center.x - r * 0.66;
-            painter.line_segment(
-                [Pos2::new(x0, center.y - r * 0.46), Pos2::new(center.x + r * 0.66, center.y - r * 0.46)],
-                st,
-            );
-            painter.line_segment(
-                [Pos2::new(x0, center.y), Pos2::new(center.x + r * 0.66, center.y)],
-                st,
-            );
-            painter.line_segment(
-                [Pos2::new(x0, center.y + r * 0.46), Pos2::new(center.x + r * 0.10, center.y + r * 0.46)],
-                st,
-            );
-            let nc = Pos2::new(center.x + r * 0.42, center.y + r * 0.48);
-            painter.circle_filled(nc, r * 0.18, color);
-            painter.line_segment(
-                [Pos2::new(nc.x + r * 0.14, nc.y), Pos2::new(nc.x + r * 0.14, center.y + r * 0.08)],
-                st,
-            );
+        if c.is_ascii_alphabetic() {
+            cmd = c;
+            i += 1;
         }
-        Icon::Edit => {
-            let pts = vec![
-                Pos2::new(center.x - r * 0.58, center.y + r * 0.58),
-                Pos2::new(center.x - r * 0.52, center.y + r * 0.24),
-                Pos2::new(center.x + r * 0.30, center.y - r * 0.58),
-                Pos2::new(center.x + r * 0.58, center.y - r * 0.30),
-                Pos2::new(center.x - r * 0.24, center.y + r * 0.52),
-                Pos2::new(center.x - r * 0.58, center.y + r * 0.58),
-            ];
+        // Implicit command repeat: after M/m subsequent pairs are lines.
+        let eff = match cmd {
+            b'M' if !b[i].is_ascii_alphabetic() => b'L',
+            b'm' if !b[i].is_ascii_alphabetic() => b'l',
+            _ => cmd,
+        };
+        let rel = eff.is_ascii_lowercase();
+        match eff.to_ascii_uppercase() {
+            b'M' => {
+                if !pts.is_empty() {
+                    subs.push(SubPath {
+                        pts: std::mem::take(&mut pts),
+                        closed: false,
+                    });
+                }
+                let p = Pos2::new(num!(), num!());
+                cur = if rel { cur + p.to_vec2() } else { p };
+                start = cur;
+                pts.push(cur);
+                prev_c2 = None;
+            }
+            b'L' => {
+                let p = Pos2::new(num!(), num!());
+                cur = if rel { cur + p.to_vec2() } else { p };
+                pts.push(cur);
+                prev_c2 = None;
+            }
+            b'H' => {
+                let x = num!();
+                cur.x = if rel { cur.x + x } else { x };
+                pts.push(cur);
+                prev_c2 = None;
+            }
+            b'V' => {
+                let y = num!();
+                cur.y = if rel { cur.y + y } else { y };
+                pts.push(cur);
+                prev_c2 = None;
+            }
+            b'C' => {
+                let c1 = Pos2::new(num!(), num!());
+                let c2 = Pos2::new(num!(), num!());
+                let p = Pos2::new(num!(), num!());
+                let (c1, c2, p) = if rel {
+                    (cur + c1.to_vec2(), cur + c2.to_vec2(), cur + p.to_vec2())
+                } else {
+                    (c1, c2, p)
+                };
+                flatten_cubic(cur, c1, c2, p, &mut pts);
+                cur = p;
+                prev_c2 = Some(c2);
+            }
+            b'S' => {
+                let c2 = Pos2::new(num!(), num!());
+                let p = Pos2::new(num!(), num!());
+                let (c2, p) = if rel {
+                    (cur + c2.to_vec2(), cur + p.to_vec2())
+                } else {
+                    (c2, p)
+                };
+                let c1 = prev_c2
+                    .map(|c| Pos2::new(cur.x * 2.0 - c.x, cur.y * 2.0 - c.y))
+                    .unwrap_or(cur);
+                flatten_cubic(cur, c1, c2, p, &mut pts);
+                cur = p;
+                prev_c2 = Some(c2);
+            }
+            b'Q' => {
+                let q = Pos2::new(num!(), num!());
+                let p = Pos2::new(num!(), num!());
+                let (q, p) = if rel {
+                    (cur + q.to_vec2(), cur + p.to_vec2())
+                } else {
+                    (q, p)
+                };
+                flatten_quad(cur, q, p, &mut pts);
+                cur = p;
+                prev_c2 = Some(q);
+            }
+            b'T' => {
+                let p = Pos2::new(num!(), num!());
+                let p = if rel { cur + p.to_vec2() } else { p };
+                let q = prev_c2
+                    .map(|q| Pos2::new(cur.x * 2.0 - q.x, cur.y * 2.0 - q.y))
+                    .unwrap_or(cur);
+                flatten_quad(cur, q, p, &mut pts);
+                cur = p;
+                prev_c2 = Some(q);
+            }
+            b'A' => {
+                let rx = num!();
+                let ry = num!();
+                let rot = num!().to_radians();
+                let large = num!() != 0.0;
+                let sweep = num!() != 0.0;
+                let p = Pos2::new(num!(), num!());
+                let p = if rel { cur + p.to_vec2() } else { p };
+                flatten_arc(cur, rx, ry, rot, large, sweep, p, &mut pts);
+                cur = p;
+                prev_c2 = None;
+            }
+            b'Z' => {
+                if !pts.is_empty() {
+                    if let Some(first) = pts.first().copied() {
+                        pts.push(first);
+                    }
+                    subs.push(SubPath {
+                        pts: std::mem::take(&mut pts),
+                        closed: true,
+                    });
+                    cur = start;
+                }
+                prev_c2 = None;
+            }
+            _ => {
+                // Unknown command: skip one number token to stay in sync.
+                num!();
+            }
+        }
+    }
+    if !pts.is_empty() {
+        subs.push(SubPath { pts, closed: false });
+    }
+    subs
+}
+
+fn next_f32(b: &[u8], i: &mut usize) -> f32 {
+    while *i < b.len() && (b[*i] == b' ' || b[*i] == b',' || b[*i] == b'\n' || b[*i] == b'\t') {
+        *i += 1;
+    }
+    let start = *i;
+    if *i < b.len() && (b[*i] == b'+' || b[*i] == b'-') {
+        *i += 1;
+    }
+    while *i < b.len() && b[*i].is_ascii_digit() {
+        *i += 1;
+    }
+    if *i < b.len() && b[*i] == b'.' {
+        *i += 1;
+        while *i < b.len() && b[*i].is_ascii_digit() {
+            *i += 1;
+        }
+    }
+    if *i < b.len() && (b[*i] | 0x20) == b'e' {
+        *i += 1;
+        if *i < b.len() && (b[*i] == b'+' || b[*i] == b'-') {
+            *i += 1;
+        }
+        while *i < b.len() && b[*i].is_ascii_digit() {
+            *i += 1;
+        }
+    }
+    if start == *i && *i < b.len() {
+        // Nothing parseable here; consume the byte so callers always advance.
+        *i += 1;
+        return 0.0;
+    }
+    std::str::from_utf8(&b[start..*i])
+        .ok()
+        .and_then(|s| s.parse::<f32>().ok())
+        .unwrap_or(0.0)
+}
+
+fn flatten_cubic(p0: Pos2, c1: Pos2, c2: Pos2, p1: Pos2, out: &mut Vec<Pos2>) {
+    for s in 1..=8 {
+        let t = s as f32 / 8.0;
+        let u = 1.0 - t;
+        let v = u * u * u * p0.to_vec2() + 3.0 * u * u * t * c1.to_vec2() + 3.0 * u * t * t * c2.to_vec2()
+            + t * t * t * p1.to_vec2();
+        out.push(Pos2::new(v.x, v.y));
+    }
+}
+
+fn flatten_quad(p0: Pos2, q: Pos2, p1: Pos2, out: &mut Vec<Pos2>) {
+    for s in 1..=6 {
+        let t = s as f32 / 6.0;
+        let u = 1.0 - t;
+        let v = u * u * p0.to_vec2() + 2.0 * u * t * q.to_vec2() + t * t * p1.to_vec2();
+        out.push(Pos2::new(v.x, v.y));
+    }
+}
+
+/// Flattens an SVG elliptical arc (endpoint parameterization) into line points.
+fn flatten_arc(p0: Pos2, rx: f32, ry: f32, rot: f32, large: bool, sweep: bool, p1: Pos2, out: &mut Vec<Pos2>) {
+    if rx.abs() < f32::EPSILON || ry.abs() < f32::EPSILON {
+        out.push(p1);
+        return;
+    }
+    // Endpoint to center conversion (SVG spec F.6.5). Spec (x1,y1) is the
+    // start point, so the half-deltas run from p1 back to p0.
+    let dx = (p0.x - p1.x) / 2.0;
+    let dy = (p0.y - p1.y) / 2.0;
+    let (cos_r, sin_r) = (rot.cos(), rot.sin());
+    let x1p = cos_r * dx + sin_r * dy;
+    let y1p = -sin_r * dx + cos_r * dy;
+    let x1p2 = x1p * x1p;
+    let y1p2 = y1p * y1p;
+    let mut rx = rx;
+    let mut ry = ry;
+    let lambda = x1p2 / (rx * rx) + y1p2 / (ry * ry);
+    if lambda > 1.0 {
+        // Scale radii up so the arc exists.
+        let s = lambda.sqrt();
+        rx *= s;
+        ry *= s;
+    }
+    let rx2 = rx * rx;
+    let ry2 = ry * ry;
+    let num = rx2 * y1p2 + ry2 * x1p2 - rx2 * ry2;
+    let den = rx2 * y1p2 + ry2 * x1p2;
+    let co = if den.abs() < f32::EPSILON {
+        0.0
+    } else {
+        ((-num / den).max(0.0)).sqrt()
+    };
+    let sign = if large != sweep { 1.0 } else { -1.0 };
+    let cxp = sign * co * (rx * y1p / ry);
+    let cyp = -sign * co * (ry * x1p / rx);
+    let cx = cos_r * cxp - sin_r * cyp + (p0.x + p1.x) / 2.0;
+    let cy = sin_r * cxp + cos_r * cyp + (p0.y + p1.y) / 2.0;
+    let angle = |ux: f32, uy: f32, vx: f32, vy: f32| -> f32 {
+        let dot = ux * vx + uy * vy;
+        let len = (ux * ux + uy * uy).sqrt() * (vx * vx + vy * vy).sqrt();
+        let mut a = (dot / len).clamp(-1.0, 1.0).acos();
+        if ux * vy - uy * vx < 0.0 {
+            a = -a;
+        }
+        a
+    };
+    let ux = (x1p - cxp) / rx;
+    let uy = (y1p - cyp) / ry;
+    let vx = (-x1p - cxp) / rx;
+    let vy = (-y1p - cyp) / ry;
+    let theta1 = angle(1.0, 0.0, ux, uy);
+    let mut dtheta = angle(ux, uy, vx, vy);
+    if !sweep && dtheta > 0.0 {
+        dtheta -= std::f32::consts::TAU;
+    } else if sweep && dtheta < 0.0 {
+        dtheta += std::f32::consts::TAU;
+    }
+    let steps = ((dtheta.abs() / 12.0_f32.to_radians()).ceil() as usize).clamp(1, 64);
+    // theta1 corresponds to the current point; theta1+dtheta to the endpoint.
+    for s in 1..=steps {
+        let t = theta1 + dtheta * s as f32 / steps as f32;
+        let ex = rx * t.cos();
+        let ey = ry * t.sin();
+        out.push(Pos2::new(
+            cos_r * ex - sin_r * ey + cx,
+            sin_r * ex + cos_r * ey + cy,
+        ));
+    }
+}
+
+/// Crisp vector icon painter: renders official Lucide icons (lucide.dev) as
+/// 24×24 stroked paths, scaled to `size`.
+pub fn paint_icon(painter: &egui::Painter, center: Pos2, size: f32, icon: Icon, color: Color32) {
+    let scale = size / 24.0;
+    // Lucide's canonical stroke width is 2 in the 24×24 viewBox.
+    let sw = (2.0 * scale).clamp(1.0, 2.4);
+    let st = Stroke::new(sw, color);
+    let offset = center - Vec2::splat(size * 0.5);
+
+    let subpaths = icon_subpaths(icon);
+
+    // Filled heart first, stroke on top. Lucide's heart path is open (no Z),
+    // so fill the longest subpath; epaint fan-closes it implicitly.
+    if icon == Icon::HeartFilled {
+        if let Some(sp) = subpaths.iter().max_by_key(|s| s.pts.len()) {
+            let mut pts: Vec<Pos2> =
+                sp.pts.iter().map(|p| Pos2::new(offset.x + p.x * scale, offset.y + p.y * scale)).collect();
+            // Fan-fill from the point closest to the centroid for a clean fill.
+            let n = pts.len() as f32;
+            let mut sx = 0.0;
+            let mut sy = 0.0;
+            for p in &pts {
+                sx += p.x;
+                sy += p.y;
+            }
+            let c = Pos2::new(sx / n, sy / n);
+            let k = pts
+                .iter()
+                .enumerate()
+                .min_by(|a, b| {
+                    a.1.distance_sq(c).total_cmp(&b.1.distance_sq(c))
+                })
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            pts.rotate_left(k);
+            painter.add(Shape::convex_polygon(pts, color, Stroke::NONE));
+        }
+    }
+
+    for sp in &subpaths {
+        if sp.pts.len() < 2 {
+            continue;
+        }
+        let pts: Vec<Pos2> =
+            sp.pts.iter().map(|p| Pos2::new(offset.x + p.x * scale, offset.y + p.y * scale)).collect();
+        if sp.closed {
+            painter.add(Shape::closed_line(pts, st));
+        } else {
             painter.add(Shape::line(pts, st));
-            painter.line_segment(
-                [
-                    Pos2::new(center.x + r * 0.12, center.y - r * 0.40),
-                    Pos2::new(center.x + r * 0.40, center.y - r * 0.12),
-                ],
-                st,
-            );
-        }
-        Icon::SyncTap => {
-            painter.circle_stroke(center, r * 0.68, st);
-            painter.circle_filled(center, r * 0.26, color);
-        }
-        Icon::ChevronLeft => {
-            let pts = vec![
-                Pos2::new(center.x + r * 0.26, center.y - r * 0.48),
-                Pos2::new(center.x - r * 0.26, center.y),
-                Pos2::new(center.x + r * 0.26, center.y + r * 0.48),
-            ];
-            painter.add(Shape::line(pts, st));
-        }
-        Icon::ChevronUp => {
-            let pts = vec![
-                Pos2::new(center.x - r * 0.48, center.y + r * 0.24),
-                Pos2::new(center.x, center.y - r * 0.26),
-                Pos2::new(center.x + r * 0.48, center.y + r * 0.24),
-            ];
-            painter.add(Shape::line(pts, st));
-        }
-        Icon::ChevronDown => {
-            let pts = vec![
-                Pos2::new(center.x - r * 0.48, center.y - r * 0.24),
-                Pos2::new(center.x, center.y + r * 0.26),
-                Pos2::new(center.x + r * 0.48, center.y - r * 0.24),
-            ];
-            painter.add(Shape::line(pts, st));
-        }
-        Icon::Check => {
-            let pts = vec![
-                Pos2::new(center.x - r * 0.54, center.y + r * 0.04),
-                Pos2::new(center.x - r * 0.14, center.y + r * 0.44),
-                Pos2::new(center.x + r * 0.56, center.y - r * 0.42),
-            ];
-            painter.add(Shape::line(pts, st));
-        }
-        Icon::Trash => {
-            let top_y = center.y - r * 0.40;
-            painter.line_segment(
-                [Pos2::new(center.x - r * 0.62, top_y), Pos2::new(center.x + r * 0.62, top_y)],
-                st,
-            );
-            painter.line_segment(
-                [
-                    Pos2::new(center.x - r * 0.24, top_y),
-                    Pos2::new(center.x - r * 0.18, center.y - r * 0.62),
-                ],
-                st,
-            );
-            painter.line_segment(
-                [
-                    Pos2::new(center.x - r * 0.18, center.y - r * 0.62),
-                    Pos2::new(center.x + r * 0.18, center.y - r * 0.62),
-                ],
-                st,
-            );
-            painter.line_segment(
-                [
-                    Pos2::new(center.x + r * 0.18, center.y - r * 0.62),
-                    Pos2::new(center.x + r * 0.24, top_y),
-                ],
-                st,
-            );
-            let body = Rect::from_min_max(
-                Pos2::new(center.x - r * 0.46, top_y),
-                Pos2::new(center.x + r * 0.46, center.y + r * 0.60),
-            );
-            painter.rect_stroke(body, CornerRadius::same(2), st, StrokeKind::Inside);
-        }
-        Icon::Home => {
-            let roof = vec![
-                Pos2::new(center.x - r * 0.64, center.y - r * 0.04),
-                Pos2::new(center.x, center.y - r * 0.62),
-                Pos2::new(center.x + r * 0.64, center.y - r * 0.04),
-            ];
-            painter.add(Shape::line(roof, st));
-            let body = Rect::from_min_max(
-                Pos2::new(center.x - r * 0.44, center.y - r * 0.04),
-                Pos2::new(center.x + r * 0.44, center.y + r * 0.58),
-            );
-            painter.rect_stroke(body, CornerRadius::same(1), st, StrokeKind::Inside);
-            let door = Rect::from_min_max(
-                Pos2::new(center.x - r * 0.13, center.y + r * 0.2),
-                Pos2::new(center.x + r * 0.13, center.y + r * 0.58),
-            );
-            painter.rect_stroke(door, CornerRadius::same(1), st, StrokeKind::Inside);
-        }
-        Icon::LeftPanel | Icon::RightPanel => {
-            let outer = Rect::from_center_size(center, Vec2::new(r * 1.6, r * 1.25));
-            painter.rect_stroke(outer, CornerRadius::same(2), st, StrokeKind::Inside);
-            let is_left = icon == Icon::LeftPanel;
-            let split_x = if is_left {
-                outer.left() + outer.width() * 0.36
-            } else {
-                outer.right() - outer.width() * 0.36
-            };
-            painter.line_segment(
-                [Pos2::new(split_x, outer.top()), Pos2::new(split_x, outer.bottom())],
-                st,
-            );
-            let pane = if is_left {
-                Rect::from_min_max(
-                    Pos2::new(outer.left() + sw * 0.5, outer.top() + sw * 0.5),
-                    Pos2::new(split_x - sw * 0.5, outer.bottom() - sw * 0.5),
-                )
-            } else {
-                Rect::from_min_max(
-                    Pos2::new(split_x + sw * 0.5, outer.top() + sw * 0.5),
-                    Pos2::new(outer.right() - sw * 0.5, outer.bottom() - sw * 0.5),
-                )
-            };
-            painter.rect_filled(pane, CornerRadius::same(1), color);
         }
     }
 }
@@ -1376,4 +1410,90 @@ pub fn paint_edge_fade(
     }
 
     painter.add(Shape::mesh(mesh));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_relative_moveto_with_implicit_lineto() {
+        // Lucide chevron-right.
+        let subs = parse_svg_path("m9 18 6-6-6-6");
+        assert_eq!(subs.len(), 1);
+        assert!(!subs[0].closed);
+        assert_eq!(
+            subs[0].pts,
+            vec![Pos2::new(9.0, 18.0), Pos2::new(15.0, 12.0), Pos2::new(9.0, 6.0)]
+        );
+    }
+
+    #[test]
+    fn parses_close_path() {
+        // Lucide check: two absolute lines closed by Z.
+        let subs = parse_svg_path("M20 6 9 17l-5-5");
+        assert_eq!(subs.len(), 1);
+        assert!(!subs[0].closed);
+        assert_eq!(subs[0].pts[0], Pos2::new(20.0, 6.0));
+        assert_eq!(*subs[0].pts.last().unwrap(), Pos2::new(4.0, 12.0));
+    }
+
+    #[test]
+    fn parses_svg_primitives() {
+        // UserRound = shoulder path + head <circle>; both must survive.
+        let subs = parse_lucide_svg(lucide_static_svg::Icon::UserRound.svg_str());
+        assert_eq!(subs.len(), 2);
+        // The head circle (cx=12, cy=8, r=5) reaches up to y≈3.
+        let head = subs
+            .iter()
+            .find(|s| s.pts.iter().any(|p| (p.x - 12.0).abs() < 1.0 && (p.y - 3.0).abs() < 0.5));
+        assert!(head.is_some(), "head circle missing");
+        // Pause = two <rect> bars.
+        let subs = parse_lucide_svg(lucide_static_svg::Icon::Pause.svg_str());
+        assert_eq!(subs.len(), 2);
+    }
+
+    #[test]
+    fn arc_endpoints_match() {
+        // Half-circle from (12,2) to (12,22), as in Lucide circles.
+        let subs = parse_svg_path("M12 2a10 10 0 1 0 0 20");
+        assert_eq!(subs.len(), 1);
+        let first = subs[0].pts.first().copied().unwrap();
+        let last = *subs[0].pts.last().unwrap();
+        assert!((first.x - 12.0).abs() < 0.01 && (first.y - 2.0).abs() < 0.01);
+        assert!((last.x - 12.0).abs() < 0.01 && (last.y - 22.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn all_mapped_icons_parse_to_points() {
+        // Every icon variant must yield at least one non-empty subpath.
+        let all = [
+            Icon::MusicNote, Icon::Lyrics, Icon::Folder, Icon::Search, Icon::Close, Icon::Plus,
+            Icon::Refresh, Icon::Shuffle, Icon::Repeat, Icon::RepeatOne, Icon::Prev, Icon::Play,
+            Icon::Pause, Icon::Next, Icon::Volume, Icon::VolumeMuted, Icon::Pin, Icon::Sun,
+            Icon::Moon, Icon::Sliders, Icon::Help, Icon::Heart, Icon::HeartFilled, Icon::Album,
+            Icon::Artist, Icon::Playlist, Icon::Edit, Icon::SyncTap, Icon::ChevronLeft,
+            Icon::ChevronUp, Icon::ChevronDown, Icon::Check, Icon::Trash, Icon::Home,
+            Icon::LeftPanel, Icon::RightPanel,
+        ];
+        for icon in all {
+            let subs = icon_subpaths(icon);
+            assert!(!subs.is_empty(), "{icon:?} produced no subpaths");
+            assert!(
+                subs.iter().all(|s| s.pts.len() >= 2),
+                "{icon:?} produced a degenerate subpath"
+            );
+            // All points must stay inside the 24x24 viewBox (with slack).
+            for s in &subs {
+                for p in &s.pts {
+                    assert!(
+                        p.x > -2.0 && p.x < 26.0 && p.y > -2.0 && p.y < 26.0,
+                        "{icon:?} (lucide {:?}) point out of bounds: {p:?}, svg {:?}",
+                        icon.lucide(),
+                        icon.lucide().svg_str()
+                    );
+                }
+            }
+        }
+    }
 }

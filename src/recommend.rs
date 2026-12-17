@@ -239,7 +239,14 @@ pub fn spawn_analysis_worker(rx: Receiver<AnalysisJob>) -> Receiver<AnalysisOutc
 /// and extract audio features. Returns `None` if the file cannot be decoded.
 pub fn analyze_track_file(path: &Path) -> Option<AudioFeatures> {
     let file = File::open(path).ok()?;
-    let mut dec: Decoder<BufReader<File>> = Decoder::new(BufReader::new(file)).ok()?;
+    // rodio panics via unreachable!() when the demuxer's initial seek fails
+    // (e.g. file replaced/locked mid-rescan); isolate per track instead of
+    // killing the whole analysis worker.
+    let mut dec: Decoder<BufReader<File>> = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        Decoder::new(BufReader::new(file))
+    }))
+    .ok()?
+    .ok()?;
     let sr = dec.sample_rate().max(1);
     let channels = dec.channels().max(1) as usize;
     let stride = (sr as usize / 11025).max(1);

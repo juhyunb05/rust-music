@@ -2048,6 +2048,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
+name = "lucide-static-svg"
+version = "1.93.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fe3f252ea6557cde0aea77b11692d48a659a3d721f1d54561f561ebfa4999d8f"
+
+[[package]]
 name = "mach2"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3144,6 +3150,7 @@ dependencies = [
  "encoding_rs",
  "image",
  "lofty",
+ "lucide-static-svg",
  "rand 0.8.8",
  "raw-window-handle",
  "rfd",

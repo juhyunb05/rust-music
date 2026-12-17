@@ -23,6 +23,7 @@ encoding_rs = "0.8"
 rand = "0.8"
 ureq = { version = "2", features = ["json"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "bmp", "gif"] }
+lucide-static-svg = { version = "1.93", default-features = false, features = ["svg"] }
 raw-window-handle = "0.6"
 
 [build-dependencies]
