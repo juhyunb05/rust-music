@@ -3,7 +3,7 @@ use crate::apple_ui::{self as ui_kit, ButtonVariant, Icon, Theme};
 use crate::audio::{AudioEngine, PlaybackState};
 use crate::config::{default_right_panel_width, default_sidebar_width, AppConfig, RepeatMode};
 use crate::metadata::{
-    format_duration, load_album_art_rgba, load_library_cache_streaming, rename_track_files,
+    format_duration, load_album_art_rgba, load_library_cache_streaming, matches_text_query, rename_track_files,
     save_embedded_lyrics, save_library_cache_async, save_track_metadata, scan_directories_async,
     EditableMetadata, ScanMessage, Track,
 };
@@ -952,7 +952,7 @@ impl MusicPlayerApp {
 
     fn rebuild_filter(&mut self) {
         let q = self.search_query.trim();
-        self.filtered_indices = match &self.active_view {
+        let mut indices: Vec<usize> = match &self.active_view {
             ActiveView::Playlist(pl_idx) => {
                 if let Some(pl) = self.playlists.get(*pl_idx) {
                     pl.tracks
@@ -1015,6 +1015,19 @@ impl MusicPlayerApp {
                 .map(|(i, _)| i)
                 .collect(),
         };
+
+        if !q.is_empty()
+            && matches!(
+                self.active_view,
+                ActiveView::AllSongs
+                    | ActiveView::Playlist(_)
+                    | ActiveView::Likes
+                    | ActiveView::WithSubtitles
+            )
+        {
+            indices.sort_by_key(|&i| !self.tracks[i].matches_title_query(q));
+        }
+        self.filtered_indices = indices;
 
         self.last_search_query = self.search_query.clone();
         self.last_view_for_filter = self.active_view.clone();
@@ -3095,6 +3108,7 @@ impl MusicPlayerApp {
             artist: String,
             rep_path: PathBuf,
             count: usize,
+            primary: bool,
         }
 
         let mut map: BTreeMap<String, AlbumGroup> = BTreeMap::new();
@@ -3104,17 +3118,25 @@ impl MusicPlayerApp {
             }
             let alb = Self::track_album_label(t, self.lang()).to_string();
             let art = Self::track_artist_label(t, self.lang()).to_string();
+            let primary = !q.is_empty() && t.matches_album_query(&q);
             map.entry(alb.clone())
-                .and_modify(|g| g.count += 1)
+                .and_modify(|g| {
+                    g.count += 1;
+                    g.primary |= primary;
+                })
                 .or_insert_with(|| AlbumGroup {
                     name: alb,
                     artist: art,
                     rep_path: t.path.clone(),
                     count: 1,
+                    primary,
                 });
         }
 
-        let groups: Vec<AlbumGroup> = map.into_values().collect();
+        let mut groups: Vec<AlbumGroup> = map.into_values().collect();
+        if !q.is_empty() {
+            groups.sort_by_key(|g| !g.primary);
+        }
 
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
@@ -3327,6 +3349,7 @@ impl MusicPlayerApp {
             rep_path: PathBuf,
             albums: HashSet<String>,
             count: usize,
+            primary: bool,
         }
 
         let mut map: BTreeMap<String, ArtistGroup> = BTreeMap::new();
@@ -3336,10 +3359,13 @@ impl MusicPlayerApp {
             }
             let alb = Self::track_album_label(t, self.lang()).to_string();
             for art in Self::split_artists(Self::track_artist_label(t, self.lang())) {
+                let primary = !q.is_empty()
+                    && matches_text_query(&q, &[art.as_str()], &["artist", "아티스트", "가수"]);
                 map.entry(art.clone())
                     .and_modify(|g| {
                         g.albums.insert(alb.clone());
                         g.count += 1;
+                        g.primary |= primary;
                     })
                     .or_insert_with(|| {
                         let mut albums = HashSet::new();
@@ -3349,12 +3375,16 @@ impl MusicPlayerApp {
                             rep_path: t.path.clone(),
                             albums,
                             count: 1,
+                            primary,
                         }
                     });
             }
         }
 
-        let groups: Vec<ArtistGroup> = map.into_values().collect();
+        let mut groups: Vec<ArtistGroup> = map.into_values().collect();
+        if !q.is_empty() {
+            groups.sort_by_key(|g| !g.primary);
+        }
 
         ui.horizontal(|ui| {
             ui.vertical(|ui| {

@@ -336,6 +336,15 @@ impl Track {
         self.search_blob = blob_parts.join(" ").to_lowercase();
     }
 
+    /// Match a query against one logical field, keeping the same token/field-prefix syntax as matches_query.
+    pub fn matches_title_query(&self, query: &str) -> bool {
+        matches_text_query(query, &[&self.title], &["title", "제목"])
+    }
+
+    pub fn matches_album_query(&self, query: &str) -> bool {
+        matches_text_query(query, &[&self.album], &["album", "앨범"])
+    }
+
     /// Match a search query against ALL metadata fields.
     pub fn matches_query(&self, query: &str) -> bool {
         let tokens = tokenize_query(query);
@@ -409,6 +418,28 @@ fn file_stat(path: &Path) -> (u64, u64) {
     } else {
         (0, 0)
     }
+}
+
+pub fn matches_text_query(query: &str, texts: &[&str], field_names: &[&str]) -> bool {
+    let tokens = tokenize_query(query);
+    if tokens.is_empty() {
+        return true;
+    }
+    let lowered: Vec<String> = texts.iter().map(|t| t.to_lowercase()).collect();
+    for token in tokens {
+        let token_lower = token.to_lowercase();
+        if let Some((field, val)) = token_lower.split_once(':') {
+            if val.is_empty() {
+                continue;
+            }
+            if !field_names.contains(&field) || !lowered.iter().any(|t| t.contains(val)) {
+                return false;
+            }
+        } else if !lowered.iter().any(|t| t.contains(&token_lower)) {
+            return false;
+        }
+    }
+    true
 }
 
 fn tokenize_query(query: &str) -> Vec<String> {
@@ -995,5 +1026,17 @@ mod tests {
         assert!(t.matches_query("tag:115"));
         assert!(t.matches_query("bpm:115"));
         assert!(!t.matches_query("artist:아이유 year:2020"));
+    }
+
+    #[test]
+    fn test_subject_field_search_priority() {
+        let t = sample_track();
+        assert!(t.matches_title_query("라일락"));
+        assert!(!t.matches_title_query("IU"));
+        assert!(t.matches_album_query("lilac"));
+        assert!(!t.matches_album_query("라일락"));
+        assert!(matches_text_query("아이유", &[t.artist.as_str()], &["artist", "아티스트", "가수"]));
+        assert!(matches_text_query("title:라일락", &["라일락"], &["title"]));
+        assert!(!matches_text_query("album:라일락", &["라일락"], &["title"]));
     }
 }
