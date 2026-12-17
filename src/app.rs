@@ -4556,6 +4556,8 @@ impl MusicPlayerApp {
 
     fn draw_lyrics_body(&mut self, ui: &mut Ui, standalone: bool, fade_bg: Color32) {
         let theme = self.theme;
+        // Lyrics are read-only display text: no text selection / I-beam cursor on hover.
+        ui.style_mut().interaction.selectable_labels = false;
         // Real ExtraBold weight for the active lyric (embedded Pretendard).
         let lyric_bold = egui::FontFamily::Name("extra_bold".into());
 
@@ -5681,6 +5683,8 @@ impl MusicPlayerApp {
         );
         left_ui.set_clip_rect(info_click_rect);
         left_ui.spacing_mut().item_spacing = Vec2::new(12.0, 4.0);
+        // Track title/artist are display-only: no text selection / I-beam cursor on hover.
+        left_ui.style_mut().interaction.selectable_labels = false;
         {
             let art_size = inner.height() - 8.0;
             let (art_rect, _) = left_ui.allocate_exact_size(Vec2::splat(art_size), Sense::hover());
