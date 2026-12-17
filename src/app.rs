@@ -4641,6 +4641,23 @@ impl MusicPlayerApp {
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
+                // Font size steppers (rightmost), shared by panel and expanded view.
+                if ui_kit::button(ui, theme, "A-", None, ButtonVariant::Secondary, 28.0)
+                    .on_hover_text(self.tr("lyrics_font_size"))
+                    .clicked()
+                {
+                    self.config.subtitle_font_size =
+                        (self.config.subtitle_font_size - 2.0).max(14.0);
+                    self.config.save();
+                }
+                if ui_kit::button(ui, theme, "A+", None, ButtonVariant::Secondary, 28.0)
+                    .on_hover_text(self.tr("lyrics_font_size"))
+                    .clicked()
+                {
+                    self.config.subtitle_font_size =
+                        (self.config.subtitle_font_size + 2.0).min(30.0);
+                    self.config.save();
+                }
                 if ui_kit::icon_button(
                     ui,
                     theme,
@@ -4756,21 +4773,6 @@ impl MusicPlayerApp {
                             .clicked()
                         {
                             self.load_manual_subtitle();
-                        }
-                    });
-
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        ui.label(egui::RichText::new(self.tr("lyrics_font_size")).size(11.5).color(theme.text_secondary));
-                        if ui_kit::button(ui, theme, "A-", None, ButtonVariant::Secondary, 24.0).clicked() {
-                            self.config.subtitle_font_size =
-                                (self.config.subtitle_font_size - 2.0).max(14.0);
-                            self.config.save();
-                        }
-                        if ui_kit::button(ui, theme, "A+", None, ButtonVariant::Secondary, 24.0).clicked() {
-                            self.config.subtitle_font_size =
-                                (self.config.subtitle_font_size + 2.0).min(30.0);
-                            self.config.save();
                         }
                     });
 
