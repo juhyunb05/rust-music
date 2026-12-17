@@ -3751,12 +3751,13 @@ impl MusicPlayerApp {
     fn draw_track_table(&mut self, ui: &mut Ui, playlist_idx: Option<usize>, scroll_id: &str) {
         let theme = self.theme;
         let total_w = ui.available_width();
+        let w_art = 40.0;
         let w_num = 36.0;
         let w_like = 30.0;
         let w_fmt = 52.0;
         let w_sub = 46.0;
         let w_dur = 56.0;
-        let flex = (total_w - (w_num + w_like + w_fmt + w_sub + w_dur) - 12.0).max(160.0);
+        let flex = (total_w - (w_art + w_num + w_like + w_fmt + w_sub + w_dur) - 12.0).max(160.0);
         let w_title = flex * 0.44;
         let w_artist = flex * 0.28;
         let w_album = flex * 0.28;
@@ -3773,6 +3774,7 @@ impl MusicPlayerApp {
                     None
                 }
             };
+            ui.add_space(w_art);
             if !fixed_album_order
                 && ui_kit::column_header(ui, theme, "#", ind(SortColumn::TrackNum), w_num, false)
                     .clicked()
@@ -3854,6 +3856,8 @@ impl MusicPlayerApp {
                 ui.spacing_mut().item_spacing.y = 1.0;
                 for vis_row in row_range {
                     let track_idx = self.filtered_indices[vis_row];
+                    let art_path = self.tracks[track_idx].path.clone();
+                    let art_tex = self.get_or_request_thumb(&art_path);
                     let track = &self.tracks[track_idx];
                     let is_selected = self.selected_track_idx == Some(track_idx);
                     let is_playing = self.playing_track_idx == Some(track_idx);
@@ -3866,7 +3870,7 @@ impl MusicPlayerApp {
 
                     // Heart button hit rect inside row
                     let like_rect = Rect::from_center_size(
-                        Pos2::new(rect.left() + w_num + w_title + w_artist + w_album + w_like * 0.5, rect.center().y),
+                        Pos2::new(rect.left() + w_art + w_num + w_title + w_artist + w_album + w_like * 0.5, rect.center().y),
                         Vec2::splat(26.0),
                     );
                     let like_resp = ui.interact(
@@ -3886,6 +3890,13 @@ impl MusicPlayerApp {
 
                         let mut x = rect.left();
                         let cy = rect.center().y;
+
+                        let art_rect = Rect::from_center_size(
+                            Pos2::new(x + w_art * 0.5, cy),
+                            Vec2::splat(30.0),
+                        );
+                        ui_kit::paint_rounded_art(ui, art_rect, theme, art_tex.as_ref(), 5, Icon::MusicNote);
+                        x += w_art;
 
                         let num_center = Pos2::new(x + 18.0, cy);
                         if is_playing && is_audio_playing {
