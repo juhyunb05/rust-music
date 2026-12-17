@@ -148,7 +148,6 @@ pub enum Icon {
     MusicNote,
     Lyrics,
     Folder,
-    Info,
     Search,
     Close,
     Plus,
@@ -182,6 +181,8 @@ pub enum Icon {
     Check,
     Trash,
     Home,
+    LeftPanel,
+    RightPanel,
 }
 
 /// Crisp vector icon painter (zero emoji dependency)
@@ -238,14 +239,6 @@ pub fn paint_icon(painter: &egui::Painter, center: Pos2, size: f32, icon: Icon, 
                 Pos2::new(center.x + r * 0.02, center.y - r * 0.32),
             ];
             painter.add(Shape::line(pts, st));
-        }
-        Icon::Info => {
-            painter.circle_stroke(center, r * 0.72, st);
-            painter.circle_filled(Pos2::new(center.x, center.y - r * 0.30), (sw * 0.6).max(0.9), color);
-            painter.line_segment(
-                [Pos2::new(center.x, center.y - r * 0.04), Pos2::new(center.x, center.y + r * 0.36)],
-                st,
-            );
         }
         Icon::Search => {
             let c = Pos2::new(center.x - r * 0.12, center.y - r * 0.12);
@@ -676,6 +669,32 @@ pub fn paint_icon(painter: &egui::Painter, center: Pos2, size: f32, icon: Icon, 
                 Pos2::new(center.x + r * 0.13, center.y + r * 0.58),
             );
             painter.rect_stroke(door, CornerRadius::same(1), st, StrokeKind::Inside);
+        }
+        Icon::LeftPanel | Icon::RightPanel => {
+            let outer = Rect::from_center_size(center, Vec2::new(r * 1.6, r * 1.25));
+            painter.rect_stroke(outer, CornerRadius::same(2), st, StrokeKind::Inside);
+            let is_left = icon == Icon::LeftPanel;
+            let split_x = if is_left {
+                outer.left() + outer.width() * 0.36
+            } else {
+                outer.right() - outer.width() * 0.36
+            };
+            painter.line_segment(
+                [Pos2::new(split_x, outer.top()), Pos2::new(split_x, outer.bottom())],
+                st,
+            );
+            let pane = if is_left {
+                Rect::from_min_max(
+                    Pos2::new(outer.left() + sw * 0.5, outer.top() + sw * 0.5),
+                    Pos2::new(split_x - sw * 0.5, outer.bottom() - sw * 0.5),
+                )
+            } else {
+                Rect::from_min_max(
+                    Pos2::new(split_x + sw * 0.5, outer.top() + sw * 0.5),
+                    Pos2::new(outer.right() - sw * 0.5, outer.bottom() - sw * 0.5),
+                )
+            };
+            painter.rect_filled(pane, CornerRadius::same(1), color);
         }
     }
 }

@@ -24,6 +24,12 @@ pub struct AppConfig {
     pub subtitle_font_size: f32,
     pub show_subtitle_panel: bool,
     #[serde(default = "default_true")]
+    pub show_sidebar_panel: bool,
+    #[serde(default = "default_sidebar_width")]
+    pub sidebar_width: f32,
+    #[serde(default = "default_right_panel_width")]
+    pub right_panel_width: f32,
+    #[serde(default = "default_true")]
     pub dark_mode: bool,
     #[serde(default = "default_true")]
     pub auto_fetch_synced_lyrics: bool,
@@ -41,6 +47,14 @@ fn default_lang() -> String {
     "ko".to_owned()
 }
 
+pub fn default_sidebar_width() -> f32 {
+    212.0
+}
+
+pub fn default_right_panel_width() -> f32 {
+    340.0
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
@@ -51,6 +65,9 @@ impl Default for AppConfig {
             auto_scroll_subtitles: true,
             subtitle_font_size: 20.0,
             show_subtitle_panel: true,
+            show_sidebar_panel: true,
+            sidebar_width: default_sidebar_width(),
+            right_panel_width: default_right_panel_width(),
             dark_mode: true,
             auto_fetch_synced_lyrics: true,
             liked_paths: Vec::new(),
