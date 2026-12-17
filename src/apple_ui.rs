@@ -983,6 +983,21 @@ pub fn button_sized(
     height: f32,
     fixed_width: Option<f32>,
 ) -> Response {
+    button_sized_aligned(ui, theme, label, icon, variant, height, fixed_width, false)
+}
+
+/// Like [`button_sized`], but content is left-aligned inside `fixed_width`
+/// (used for the settings sidebar tabs).
+pub fn button_sized_aligned(
+    ui: &mut Ui,
+    theme: Theme,
+    label: &str,
+    icon: Option<Icon>,
+    variant: ButtonVariant,
+    height: f32,
+    fixed_width: Option<f32>,
+    align_left: bool,
+) -> Response {
     let font = FontId::proportional(if height <= 24.0 { 11.5 } else { 12.5 });
     let fg = match variant {
         ButtonVariant::Primary => Color32::WHITE,
@@ -1022,7 +1037,11 @@ pub fn button_sized(
         }
 
         let content_w = galley.size().x + icon_space;
-        let mut x = rect.center().x - content_w * 0.5;
+        let mut x = if align_left {
+            rect.left() + pad_x
+        } else {
+            rect.center().x - content_w * 0.5
+        };
         if let Some(ic) = icon {
             paint_icon(painter, Pos2::new(x + 6.0, rect.center().y), 13.0, ic, fg);
             x += icon_space;

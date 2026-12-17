@@ -5910,7 +5910,7 @@ impl MusicPlayerApp {
                                     } else {
                                         ButtonVariant::Ghost
                                     };
-                                    if ui_kit::button_sized(
+                                    if ui_kit::button_sized_aligned(
                                         ui,
                                         theme,
                                         self.tr(key),
@@ -5918,6 +5918,7 @@ impl MusicPlayerApp {
                                         variant,
                                         34.0,
                                         Some(140.0),
+                                        true,
                                     )
                                     .clicked()
                                     {
