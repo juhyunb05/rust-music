@@ -5589,7 +5589,9 @@ impl MusicPlayerApp {
                 .layout(Layout::top_down(Align::Min)),
         );
         left_ui.set_clip_rect(left_inner);
-        left_ui.spacing_mut().item_spacing = Vec2::new(8.0, 10.0);
+        // Shrink the vertical rhythm on short windows so the transport row stays visible.
+        let vscale = (left_inner.height() / 520.0).clamp(0.55, 1.0);
+        left_ui.spacing_mut().item_spacing = Vec2::new(8.0, 10.0 * vscale);
 
         let mut open_artist: Option<String> = None;
         let mut open_album: Option<String> = None;
@@ -5613,11 +5615,14 @@ impl MusicPlayerApp {
         let playing_track = playing_track_idx.and_then(|i| self.tracks.get(i)).cloned();
         let is_playing = self.audio.state() == PlaybackState::Playing;
 
+        // Fixed vertical cost: collapse row + title/artist/album + actions +
+        // seek + transport rows plus their paddings (~334 at full scale).
+        let fixed_h = 334.0 * vscale;
         let art_size = (left_inner.width() - 40.0)
-            .min(left_inner.height() - 270.0)
-            .clamp(140.0, 320.0);
+            .min(left_inner.height() - fixed_h)
+            .clamp(80.0, 320.0);
 
-        left_ui.add_space(((left_inner.height() - art_size - 260.0) * 0.30).max(8.0));
+        left_ui.add_space(((left_inner.height() - art_size - fixed_h) * 0.30).max(0.0));
         left_ui.vertical_centered(|ui| {
             let (art_rect, _) = ui.allocate_exact_size(Vec2::splat(art_size), Sense::hover());
             if self.album_art.is_some() {
@@ -5641,7 +5646,7 @@ impl MusicPlayerApp {
                 );
             }
 
-            ui.add_space(16.0);
+            ui.add_space(16.0 * vscale);
             if let Some(ref tr) = playing_track {
                 ui.add(
                     egui::Label::new(
@@ -5696,7 +5701,7 @@ impl MusicPlayerApp {
                     }
                 }
 
-                ui.add_space(8.0);
+                ui.add_space(8.0 * vscale);
                 let liked = self.is_liked(&tr.path);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
@@ -5745,11 +5750,11 @@ impl MusicPlayerApp {
                     );
                 });
 
-                ui.add_space(10.0);
+                ui.add_space(10.0 * vscale);
                 ui.horizontal(|ui| {
                     self.draw_seek_bar(ui, theme, left_inner.width());
                 });
-                ui.add_space(4.0);
+                ui.add_space(4.0 * vscale);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 12.0;
                     let row_w = 40.0 * 5.0 + 12.0 * 4.0;
