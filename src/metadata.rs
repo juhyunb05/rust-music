@@ -70,6 +70,11 @@ impl Track {
                 .is_some_and(|s| !s.trim().is_empty())
     }
 
+    /// Album identity: both the album name and its album artist must match.
+    pub fn album_identity(&self) -> (&str, &str) {
+        (self.album.trim(), self.album_artist.trim())
+    }
+
     /// Timestamped (synced) lyrics present? Looks for LRC `[mm:ss]` / `[offset:]` or SRT `-->`.
     pub fn has_synced_lyrics(&self) -> bool {
         let t = &self.searchable_lyrics;
@@ -1120,5 +1125,20 @@ mod tests {
 
         let _ = std::fs::remove_file(&cache);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn album_identity_requires_same_album_artist() {
+        let t = sample_track();
+        let mut same = t.clone();
+        same.album_artist = format!(" {} ", t.album_artist);
+        assert_eq!(t.album_identity(), same.album_identity());
+
+        let mut other = t.clone();
+        other.album_artist = "Other Artist".to_string();
+        assert_ne!(t.album_identity(), other.album_identity());
+
+        other.album = "Other Album".to_string();
+        assert_ne!(t.album_identity(), other.album_identity());
     }
 }

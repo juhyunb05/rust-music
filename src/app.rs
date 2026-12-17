@@ -107,7 +107,7 @@ enum ActiveView {
     Home,
     AllSongs,
     Albums,
-    AlbumDetail(String),
+    AlbumDetail(String, String), // album name, album artist
     Artists,
     ArtistDetail(String),
     Likes,
@@ -1073,12 +1073,16 @@ impl MusicPlayerApp {
         }
     }
 
-    fn track_album_label<'a>(t: &'a Track, lang: Lang) -> &'a str {
-        if t.album.trim().is_empty() {
+    fn album_label<'a>(name: &'a str, lang: Lang) -> &'a str {
+        if name.trim().is_empty() {
             tr(lang, "unknown_album")
         } else {
-            t.album.trim()
+            name
         }
+    }
+
+    fn track_album_label<'a>(t: &'a Track, lang: Lang) -> &'a str {
+        Self::album_label(&t.album, lang)
     }
 
     fn track_artist_label<'a>(t: &'a Track, lang: Lang) -> &'a str {
@@ -1129,13 +1133,13 @@ impl MusicPlayerApp {
                 .filter(|(_, t)| t.has_subtitles() && (q.is_empty() || t.matches_query(q)))
                 .map(|(i, _)| i)
                 .collect(),
-            ActiveView::AlbumDetail(album_name) => {
+            ActiveView::AlbumDetail(album_name, album_artist) => {
                 let mut indices: Vec<usize> = self
                     .tracks
                     .iter()
                     .enumerate()
                     .filter(|(_, t)| {
-                        Self::track_album_label(t, self.lang()) == album_name.as_str()
+                        t.album_identity() == (album_name.as_str(), album_artist.as_str())
                             && (q.is_empty() || t.matches_query(q))
                     })
                     .map(|(i, _)| i)
@@ -1895,7 +1899,7 @@ impl MusicPlayerApp {
         let album_count = self
             .tracks
             .iter()
-            .map(|t| Self::track_album_label(t, self.lang()))
+            .map(|t| t.album_identity())
             .collect::<std::collections::HashSet<_>>()
             .len();
         let artist_count = self
@@ -1964,7 +1968,7 @@ impl MusicPlayerApp {
                     Icon::Album,
                     self.tr("nav_albums"),
                     Some(album_count.to_string()),
-                    matches!(self.active_view, ActiveView::Albums | ActiveView::AlbumDetail(_)),
+                    matches!(self.active_view, ActiveView::Albums | ActiveView::AlbumDetail(..)),
                 )
                 .clicked()
                 {
@@ -2191,7 +2195,7 @@ impl MusicPlayerApp {
                 self.draw_playlist_view(&mut content_ui, pl_idx);
             }
             ActiveView::Albums => self.draw_albums_view(&mut content_ui),
-            ActiveView::AlbumDetail(album_name) => {
+            ActiveView::AlbumDetail(album_name, _) => {
                 self.draw_album_detail_view(&mut content_ui, &album_name);
             }
             ActiveView::Artists => self.draw_artists_view(&mut content_ui),
@@ -3347,27 +3351,30 @@ impl MusicPlayerApp {
 
         struct AlbumGroup {
             name: String,
+            album_artist: String,
             artist: String,
             rep_path: PathBuf,
             count: usize,
             primary: bool,
         }
 
-        let mut map: BTreeMap<String, AlbumGroup> = BTreeMap::new();
+        let mut map: BTreeMap<(String, String), AlbumGroup> = BTreeMap::new();
         for t in &self.tracks {
             if !q.is_empty() && !t.matches_query(&q) {
                 continue;
             }
-            let alb = Self::track_album_label(t, self.lang()).to_string();
+            let (alb, aa) = t.album_identity();
+            let key = (alb.to_string(), aa.to_string());
             let art = Self::track_artist_label(t, self.lang()).to_string();
             let primary = !q.is_empty() && t.matches_album_query(&q);
-            map.entry(alb.clone())
+            map.entry(key)
                 .and_modify(|g| {
                     g.count += 1;
                     g.primary |= primary;
                 })
                 .or_insert_with(|| AlbumGroup {
-                    name: alb,
+                    name: alb.to_string(),
+                    album_artist: aa.to_string(),
                     artist: art,
                     rep_path: t.path.clone(),
                     count: 1,
@@ -3418,7 +3425,7 @@ impl MusicPlayerApp {
         let art_sz = (card_w - 16.0).max(90.0);
         let card_h = art_sz + 56.0;
 
-        let mut opened_album: Option<String> = None;
+        let mut opened_album: Option<(String, String)> = None;
 
         let albums_out = ScrollArea::vertical()
             .id_salt("albums_grid_scroll")
@@ -3461,7 +3468,7 @@ impl MusicPlayerApp {
                                 ui.painter().with_clip_rect(title_rect).text(
                                     title_rect.left_center(),
                                     Align2::LEFT_CENTER,
-                                    &g.name,
+                                    Self::album_label(&g.name, self.lang()),
                                     FontId::proportional(13.0),
                                     theme.text_primary,
                                 );
@@ -3481,7 +3488,7 @@ impl MusicPlayerApp {
                                 );
                             }
                             if resp.clicked() {
-                                opened_album = Some(g.name.clone());
+                                opened_album = Some((g.name.clone(), g.album_artist.clone()));
                             }
                         }
                     });
@@ -3490,8 +3497,8 @@ impl MusicPlayerApp {
 
         self.paint_scroll_fades(ui, &albums_out, theme.bg_surface);
 
-        if let Some(name) = opened_album {
-            self.active_view = ActiveView::AlbumDetail(name);
+        if let Some((name, album_artist)) = opened_album {
+            self.active_view = ActiveView::AlbumDetail(name, album_artist);
             self.rebuild_filter();
         }
     }
@@ -3538,7 +3545,7 @@ impl MusicPlayerApp {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 6.0;
                 ui.label(
-                    egui::RichText::new(album_name)
+                    egui::RichText::new(Self::album_label(album_name, self.lang()))
                         .size(22.0)
                         .strong()
                         .color(theme.text_primary),
@@ -3593,7 +3600,7 @@ impl MusicPlayerApp {
         struct ArtistGroup {
             name: String,
             rep_path: PathBuf,
-            albums: HashSet<String>,
+            albums: HashSet<(String, String)>,
             count: usize,
             primary: bool,
         }
@@ -3603,7 +3610,8 @@ impl MusicPlayerApp {
             if !q.is_empty() && !t.matches_query(&q) {
                 continue;
             }
-            let alb = Self::track_album_label(t, self.lang()).to_string();
+            let (alb, aa) = t.album_identity();
+            let alb = (alb.to_string(), aa.to_string());
             for art in Self::split_artists(Self::track_artist_label(t, self.lang())) {
                 let primary = !q.is_empty()
                     && matches_text_query(&q, &[art.as_str()], &["artist", "아티스트", "가수"]);
@@ -3841,7 +3849,7 @@ impl MusicPlayerApp {
         let w_artist = flex * 0.28;
         let w_album = flex * 0.28;
 
-        let fixed_album_order = matches!(self.active_view, ActiveView::AlbumDetail(_));
+        let fixed_album_order = matches!(self.active_view, ActiveView::AlbumDetail(..));
         let cur_sort_col = if fixed_album_order { SortColumn::TrackNum } else { self.sort_col };
         let cur_sort_asc = if fixed_album_order { true } else { self.sort_asc };
         ui.horizontal(|ui| {
@@ -5594,7 +5602,7 @@ impl MusicPlayerApp {
         left_ui.spacing_mut().item_spacing = Vec2::new(8.0, 10.0 * vscale);
 
         let mut open_artist: Option<String> = None;
-        let mut open_album: Option<String> = None;
+        let mut open_album: Option<(String, String)> = None;
 
         left_ui.horizontal(|ui| {
             if ui_kit::button(
@@ -5697,7 +5705,8 @@ impl MusicPlayerApp {
                         )
                         .on_hover_cursor(egui::CursorIcon::PointingHand);
                     if album_resp.clicked() {
-                        open_album = Some(album_lbl.to_string());
+                        let (alb, aa) = tr.album_identity();
+                        open_album = Some((alb.to_string(), aa.to_string()));
                     }
                 }
 
@@ -5775,8 +5784,8 @@ impl MusicPlayerApp {
             self.active_view = ActiveView::ArtistDetail(name);
             self.now_playing_expanded = false;
             self.rebuild_filter();
-        } else if let Some(name) = open_album {
-            self.active_view = ActiveView::AlbumDetail(name);
+        } else if let Some((name, album_artist)) = open_album {
+            self.active_view = ActiveView::AlbumDetail(name, album_artist);
             self.now_playing_expanded = false;
             self.rebuild_filter();
         }
