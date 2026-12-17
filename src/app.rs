@@ -3738,8 +3738,9 @@ impl MusicPlayerApp {
     fn draw_track_table(&mut self, ui: &mut Ui, playlist_idx: Option<usize>, scroll_id: &str) {
         let theme = self.theme;
         let total_w = ui.available_width();
+        let show_num = !matches!(self.active_view, ActiveView::AllSongs);
         let w_art = 32.0;
-        let w_num = 36.0;
+        let w_num = if show_num { 36.0 } else { 0.0 };
         let w_like = 30.0;
         let w_fmt = 52.0;
         let w_sub = 46.0;
@@ -3750,7 +3751,6 @@ impl MusicPlayerApp {
         let w_album = flex * 0.28;
 
         let fixed_album_order = matches!(self.active_view, ActiveView::AlbumDetail(_));
-        let show_num = !matches!(self.active_view, ActiveView::AllSongs);
         let cur_sort_col = if fixed_album_order { SortColumn::TrackNum } else { self.sort_col };
         let cur_sort_asc = if fixed_album_order { true } else { self.sort_asc };
         ui.horizontal(|ui| {
@@ -3769,9 +3769,6 @@ impl MusicPlayerApp {
                     .clicked()
             {
                 self.toggle_sort(SortColumn::TrackNum);
-            }
-            if !show_num {
-                ui.add_space(w_num);
             }
             if !fixed_album_order
                 && ui_kit::column_header(ui, theme, self.tr("col_title"), ind(SortColumn::Title), w_title, false)
