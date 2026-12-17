@@ -2,7 +2,7 @@
 name = "rustmusic"
 version = "0.1.0"
 edition = "2021"
-description = "Rust Music - Windows NT 4.0 style music player with full metadata search and real-time subtitles"
+description = "Rust Music - modern desktop music player with full metadata search and real-time subtitles"
 
 [package.metadata.winresource]
 ProductName = "Rust Music"
