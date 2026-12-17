@@ -125,6 +125,7 @@ pub struct MusicPlayerApp {
     // Playlist creation modal
     show_new_playlist_modal: bool,
     new_playlist_name: String,
+    pending_playlist_track: Option<PathBuf>,
 
     // Transient toast notification (text, created_at)
     toast: Option<(String, Instant)>,
@@ -262,6 +263,7 @@ impl MusicPlayerApp {
             is_editing_meta: false,
             show_new_playlist_modal: false,
             new_playlist_name: String::new(),
+            pending_playlist_track: None,
             toast: None,
             scan_rx: None,
             scan_buffer: Vec::new(),
@@ -1333,6 +1335,7 @@ impl MusicPlayerApp {
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             if self.show_new_playlist_modal {
                 self.show_new_playlist_modal = false;
+                self.pending_playlist_track = None;
             } else if self.show_search_help {
                 self.show_search_help = false;
             } else if self.now_playing_expanded {
@@ -1781,6 +1784,7 @@ impl MusicPlayerApp {
                             .clicked()
                         {
                             self.new_playlist_name.clear();
+                            self.pending_playlist_track = None;
                             self.show_new_playlist_modal = true;
                         }
                         if ui_kit::icon_button(ui, theme, Icon::Folder, false, 22.0, 11.0)
@@ -2738,6 +2742,7 @@ impl MusicPlayerApp {
         }
         if request_new_playlist {
             self.new_playlist_name.clear();
+            self.pending_playlist_track = None;
             self.show_new_playlist_modal = true;
         }
     }
@@ -3684,6 +3689,7 @@ impl MusicPlayerApp {
                             if playlists_snapshot.is_empty() {
                                 if ui.button(self.tr("menu_new_pl")).clicked() {
                                     self.new_playlist_name.clear();
+                                    self.pending_playlist_track = None;
                                     self.show_new_playlist_modal = true;
                                     ui.close_menu();
                                 }
@@ -5206,6 +5212,7 @@ impl MusicPlayerApp {
                 .map(|(i, p)| (i, p.name.clone()))
                 .collect();
             let mut add_to_pl: Option<(usize, PathBuf)> = None;
+            let mut open_new_playlist = false;
             egui::popup::popup_above_or_below_widget(
                 &heart_ui,
                 pl_popup_id,
@@ -5223,10 +5230,20 @@ impl MusicPlayerApp {
                             }
                         }
                     }
+                    pui.separator();
+                    if pui.button(self.tr("menu_new_pl")).clicked() {
+                        open_new_playlist = true;
+                    }
                 },
             );
             if let Some((pi, tp)) = add_to_pl {
                 self.add_track_to_playlist(pi, &tp);
+            }
+            if open_new_playlist {
+                heart_ui.memory_mut(|mem| mem.toggle_popup(pl_popup_id));
+                self.new_playlist_name.clear();
+                self.pending_playlist_track = Some(tr.path.clone());
+                self.show_new_playlist_modal = true;
             }
         }
 
@@ -5452,6 +5469,7 @@ impl MusicPlayerApp {
                     }
                     if ui_kit::button(ui, theme, self.tr("btn_cancel"), None, ButtonVariant::Secondary, 30.0).clicked() {
                         self.show_new_playlist_modal = false;
+                        self.pending_playlist_track = None;
                     }
                 });
             });
@@ -5463,12 +5481,19 @@ impl MusicPlayerApp {
                 let name = pl.name.clone();
                 self.playlists = load_all_playlists();
                 self.home_dirty = true;
+                let pending_track = self.pending_playlist_track.take();
                 if let Some(idx) = self.playlists.iter().position(|p| paths_equal(&p.path, &pl.path)) {
                     self.active_view = ActiveView::Playlist(idx);
                     self.rebuild_filter();
+                    if let Some(track_path) = pending_track {
+                        self.add_track_to_playlist(idx, &track_path);
+                    } else {
+                        self.show_toast(self.tr("toast_pl_created").replace("{name}", &name));
+                    }
+                } else {
+                    self.show_toast(self.tr("toast_pl_created").replace("{name}", &name));
                 }
                 self.show_new_playlist_modal = false;
-                self.show_toast(self.tr("toast_pl_created").replace("{name}", &name));
             }
             Err(e) => self.show_toast(e),
         }
