@@ -2321,7 +2321,8 @@ impl MusicPlayerApp {
 
     /// Top/bottom gradient fades over a vertical ScrollArea, like the lyrics panel.
     fn paint_scroll_fades(&self, ui: &Ui, out: &egui::scroll_area::ScrollAreaOutput<()>, bg: Color32) {
-        let rect = out.inner_rect;
+        // Span the full card width (the 20px layout insets are still card surface).
+        let rect = out.inner_rect.expand2(Vec2::new(20.0, 0.0));
         if rect.height() <= 70.0 {
             return;
         }
