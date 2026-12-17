@@ -311,7 +311,7 @@ impl MusicPlayerApp {
         let history = ListeningHistory::load();
         let now = Instant::now();
         let startup_always_on_top = config.always_on_top;
-        let startup_resume_track = config.resume_last_track && config.last_track_path.is_some();
+        let startup_resume_track = config.last_track_path.is_some();
         let startup_subtitle_offset_ms = config.lyrics_sync_offset_ms;
 
         Self {
@@ -665,14 +665,24 @@ impl MusicPlayerApp {
             return;
         }
         self.pending_resume_track = false;
-        if !self.config.resume_last_track {
-            return;
-        }
         let Some(path) = self.config.last_track_path.clone() else {
             return;
         };
-        if let Some(idx) = self.tracks.iter().position(|t| paths_equal(&t.path, &path)) {
+        let Some(idx) = self.tracks.iter().position(|t| paths_equal(&t.path, &path)) else {
+            return;
+        };
+        if self.config.resume_last_track {
             self.play_track_index(idx);
+        } else {
+            // Show the last track in the player bar (cover, info, lyrics) without
+            // starting playback; the play button resumes it via selected_track_idx.
+            self.playing_track_idx = Some(idx);
+            self.selected_track_idx = Some(idx);
+            let track = self.tracks[idx].clone();
+            self.subtitles =
+                load_subtitles_for_track(&track.path, track.embedded_lyrics.as_deref());
+            self.subtitle_offset_ms = self.config.lyrics_sync_offset_ms;
+            self.reset_active_lyric();
         }
     }
 
