@@ -3793,8 +3793,6 @@ impl MusicPlayerApp {
                         like_toggle_path = Some(track.path.clone());
                     } else if resp.clicked() {
                         self.selected_track_idx = Some(track_idx);
-                    }
-                    if resp.double_clicked() {
                         play_requested = Some(track_idx);
                     }
 
