@@ -2302,14 +2302,14 @@ impl MusicPlayerApp {
             mesh.vertices.push(egui::epaint::Vertex {
                 pos: Pos2::new(cx, cy),
                 uv: Pos2::ZERO,
-                color: theme.bg_elevated,
+                color: theme.bg_shell,
             });
             for i in 0..=seg {
                 let a = a0 + da * (i as f32 / seg as f32);
                 mesh.vertices.push(egui::epaint::Vertex {
                     pos: center + r * Vec2::new(a.cos(), a.sin()),
                     uv: Pos2::ZERO,
-                    color: theme.bg_elevated,
+                    color: theme.bg_shell,
                 });
             }
             for i in 1..=seg {
@@ -2340,8 +2340,9 @@ impl MusicPlayerApp {
     }
 
     /// Left/right gradient fades over a horizontal ScrollArea row.
-    fn paint_row_fades(&self, ui: &Ui, out: &egui::scroll_area::ScrollAreaOutput<()>, bg: Color32) {
-        let rect = out.inner_rect;
+    /// `rect` should be the row's actual painted bounds (the pinned row ui's
+    /// min_rect), since `out.inner_rect` is the un-shrunk available area.
+    fn paint_row_fades(&self, ui: &Ui, out: &egui::scroll_area::ScrollAreaOutput<()>, rect: Rect, bg: Color32) {
         if rect.width() <= 60.0 {
             return;
         }
@@ -2361,6 +2362,7 @@ impl MusicPlayerApp {
     fn draw_home_view(&mut self, ui: &mut Ui) {
         let theme = self.theme;
         let card_w = ui.max_rect().width() + 40.0;
+        let content_left = ui.max_rect().left();
         self.ensure_home_data(ui.ctx());
         let Some(home) = self.home_data.clone() else {
             return;
@@ -2378,13 +2380,18 @@ impl MusicPlayerApp {
             return;
         }
 
-        fn heading(ui: &mut Ui, theme: Theme, title: &str) {
-            ui.label(
-                egui::RichText::new(title)
-                    .size(15.0)
-                    .strong()
-                    .color(theme.text_primary),
-            );
+        fn heading(ui: &mut Ui, content_left: f32, theme: Theme, title: &str) {
+            ui.horizontal(|ui| {
+                // Rows are pinned to the card's left edge, which drags the
+                // cursor left; keep the heading at the content edge anyway.
+                ui.add_space((content_left - ui.cursor().min.x).max(0.0));
+                ui.label(
+                    egui::RichText::new(title)
+                        .size(15.0)
+                        .strong()
+                        .color(theme.text_primary),
+                );
+            });
         }
 
         struct BarRow {
@@ -2744,7 +2751,7 @@ impl MusicPlayerApp {
 
                 // Quick picks
                 if !home.recs.is_empty() && self.config.recommendations_enabled {
-                    heading(ui, theme, self.tr("home_quick_picks"));
+                    heading(ui, content_left, theme, self.tr("home_quick_picks"));
                     let picks: Vec<(usize, String, String, PathBuf)> = home
                         .recs
                         .iter()
@@ -2759,8 +2766,14 @@ impl MusicPlayerApp {
                             ))
                         })
                         .collect();
-                    ui.horizontal(|ui| {
-                        ui.add_space(-20.0);
+                    // Pin the row to the card's left edge so its scroll area and
+                    // fades span the full card; the 20px inset puts the first
+                    // card back at the content edge (heading alignment).
+                    let row_rect = Rect::from_min_size(
+                        Pos2::new(content_left - 20.0, ui.cursor().min.y),
+                        Vec2::new(card_w, 0.0),
+                    );
+                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(row_rect), |ui| {
                         ui.set_width(card_w);
                         let quick_out = ScrollArea::horizontal()
                             .id_salt("home_quick_scroll")
@@ -2794,14 +2807,17 @@ impl MusicPlayerApp {
                                 }
                             });
                         });
-                        self.paint_row_fades(ui, &quick_out, theme.bg_surface);
+                        self.paint_row_fades(ui, &quick_out, ui.min_rect(), theme.bg_surface);
                     });
                 }
 
                 // Playlists
-                heading(ui, theme, self.tr("home_playlists"));
-                ui.horizontal(|ui| {
-                    ui.add_space(-20.0);
+                heading(ui, content_left, theme, self.tr("home_playlists"));
+                let row_rect = Rect::from_min_size(
+                    Pos2::new(content_left - 20.0, ui.cursor().min.y),
+                    Vec2::new(card_w, 0.0),
+                );
+                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(row_rect), |ui| {
                     ui.set_width(card_w);
                     let playlists_out = ScrollArea::horizontal()
                         .id_salt("home_playlists_scroll")
@@ -2863,12 +2879,12 @@ impl MusicPlayerApp {
                             }
                         });
                     });
-                    self.paint_row_fades(ui, &playlists_out, theme.bg_surface);
+                    self.paint_row_fades(ui, &playlists_out, ui.min_rect(), theme.bg_surface);
                 });
 
                 // Recently played
                 if !home.recent.is_empty() {
-                    heading(ui, theme, self.tr("home_recent"));
+                    heading(ui, content_left, theme, self.tr("home_recent"));
                     let recent_cards: Vec<(usize, String, String, PathBuf)> = home
                         .recent
                         .iter()
@@ -2877,8 +2893,11 @@ impl MusicPlayerApp {
                             Some((idx, t.title.clone(), t.artist.clone(), t.path.clone()))
                         })
                         .collect();
-                    ui.horizontal(|ui| {
-                        ui.add_space(-20.0);
+                    let row_rect = Rect::from_min_size(
+                        Pos2::new(content_left - 20.0, ui.cursor().min.y),
+                        Vec2::new(card_w, 0.0),
+                    );
+                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(row_rect), |ui| {
                         ui.set_width(card_w);
                         let recent_out = ScrollArea::horizontal()
                             .id_salt("home_recent_scroll")
@@ -2912,15 +2931,18 @@ impl MusicPlayerApp {
                                 }
                             });
                         });
-                        self.paint_row_fades(ui, &recent_out, theme.bg_surface);
+                        self.paint_row_fades(ui, &recent_out, ui.min_rect(), theme.bg_surface);
                     });
                 }
 
                 // Mood mixes
                 if !home.mood_top.is_empty() && self.config.recommendations_enabled {
-                    heading(ui, theme, self.tr("home_moods"));
-                    ui.horizontal(|ui| {
-                        ui.add_space(-20.0);
+                    heading(ui, content_left, theme, self.tr("home_moods"));
+                    let row_rect = Rect::from_min_size(
+                        Pos2::new(content_left - 20.0, ui.cursor().min.y),
+                        Vec2::new(card_w, 0.0),
+                    );
+                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(row_rect), |ui| {
                         ui.set_width(card_w);
                         let moods_out = ScrollArea::horizontal()
                             .id_salt("home_moods_scroll")
@@ -2956,17 +2978,22 @@ impl MusicPlayerApp {
                                 }
                             });
                         });
-                        self.paint_row_fades(ui, &moods_out, theme.bg_surface);
+                        self.paint_row_fades(ui, &moods_out, ui.min_rect(), theme.bg_surface);
                     });
                 }
 
                 // Detailed recommendations list
                 if !rec_rows.is_empty() {
-                    heading(ui, theme, self.tr("home_recs"));
+                    heading(ui, content_left, theme, self.tr("home_recs"));
                     for (row_i, row) in rec_rows.iter().enumerate() {
                         let row_h = 48.0;
-                        let (rect, resp) =
-                            ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::click());
+                        // Match the scroll rows: span the full card width.
+                        let row_left = (content_left - 20.0).min(ui.cursor().min.x);
+                        let rect = Rect::from_min_size(
+                            Pos2::new(row_left, ui.cursor().min.y),
+                            Vec2::new(card_w, row_h),
+                        );
+                        let resp = ui.allocate_rect(rect, Sense::click());
                         let hovered = resp.hovered();
                         let is_playing = self.playing_track_idx == Some(row.idx);
                         let selected = self.selected_track_idx == Some(row.idx);
@@ -3084,7 +3111,7 @@ impl MusicPlayerApp {
                 }
 
                 // Taste profile stats
-                heading(ui, theme, self.tr("home_stats"));
+                heading(ui, content_left, theme, self.tr("home_stats"));
                 let tiles: [(String, String); 4] = [
                     (
                         self.tr("home_listen_time").to_string(),
@@ -3100,7 +3127,13 @@ impl MusicPlayerApp {
                         format!("{}/{}", home.analyzed, home.total),
                     ),
                 ];
-                let avail_w = ui.available_width();
+                let stats_rect = Rect::from_min_size(
+                    Pos2::new(content_left - 20.0, ui.cursor().min.y),
+                    Vec2::new(card_w, 0.0),
+                );
+                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(stats_rect), |ui| {
+                    ui.set_width(card_w);
+                let avail_w = card_w;
                 let gap = 10.0;
                 let tile_w = ((avail_w - gap * 3.0) / 4.0).max(80.0);
                 ui.horizontal(|ui| {
@@ -3152,6 +3185,7 @@ impl MusicPlayerApp {
                     bar_card(ui, theme, avail_w, self.tr("home_audio_taste"), &feat_rows, empty);
                 }
                 ui.add_space(16.0);
+                });
             });
 
         self.paint_scroll_fades(ui, &home_out, theme.bg_surface);
