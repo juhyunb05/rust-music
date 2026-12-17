@@ -2233,13 +2233,15 @@ impl MusicPlayerApp {
         ui.painter()
             .rect_filled(card, CornerRadius::same(12), theme.bg_surface);
 
-        let inner = card.shrink2(Vec2::new(20.0, 16.0));
+        // Full card height so scroll fades land on the card edge; 20px side inset
+        // for layout, while horizontal rows escape it via negative margins.
+        let inner = card.shrink2(Vec2::new(20.0, 0.0));
         let mut content_ui = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(inner)
                 .layout(Layout::top_down(Align::Min)),
         );
-        content_ui.set_clip_rect(inner);
+        content_ui.set_clip_rect(card);
         content_ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
 
         match self.active_view.clone() {
@@ -2272,6 +2274,24 @@ impl MusicPlayerApp {
                 self.draw_artist_detail_view(&mut content_ui, &artist_name);
             }
             ActiveView::Directories => self.draw_directories_view(&mut content_ui),
+        }
+
+        // Re-carve the rounded corners over full-bleed scroll content.
+        let r = 12.0;
+        for (cx, cy, sx, sy) in [
+            (card.left(), card.top(), 1.0_f32, 1.0_f32),
+            (card.right(), card.top(), -1.0, 1.0),
+            (card.left(), card.bottom(), 1.0, -1.0),
+            (card.right(), card.bottom(), -1.0, -1.0),
+        ] {
+            let sq = Rect::from_min_size(
+                Pos2::new(cx.min(cx + sx * r), cy.min(cy + sy * r)),
+                Vec2::splat(r),
+            );
+            ui.painter().rect_filled(sq, CornerRadius::ZERO, theme.bg_elevated);
+            ui.painter()
+                .with_clip_rect(sq)
+                .circle_filled(Pos2::new(cx + sx * r, cy + sy * r), r, theme.bg_surface);
         }
     }
 
@@ -2315,6 +2335,7 @@ impl MusicPlayerApp {
 
     fn draw_home_view(&mut self, ui: &mut Ui) {
         let theme = self.theme;
+        let card_w = ui.max_rect().width() + 40.0;
         self.ensure_home_data(ui.ctx());
         let Some(home) = self.home_data.clone() else {
             return;
@@ -2631,6 +2652,7 @@ impl MusicPlayerApp {
             .id_salt("home_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                ui.add_space(16.0);
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 12.0);
 
                 // Header
@@ -2712,13 +2734,17 @@ impl MusicPlayerApp {
                             ))
                         })
                         .collect();
-                    let quick_out = ScrollArea::horizontal()
-                        .id_salt("home_quick_scroll")
-                        .auto_shrink([false, true])
-                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 12.0;
+                    ui.horizontal(|ui| {
+                        ui.add_space(-20.0);
+                        ui.set_width(card_w);
+                        let quick_out = ScrollArea::horizontal()
+                            .id_salt("home_quick_scroll")
+                            .auto_shrink([false, true])
+                            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.add_space(20.0);
+                                    ui.spacing_mut().item_spacing.x = 12.0;
                                 for (pos, (_idx, title, artist, path)) in picks.iter().enumerate() {
                                     let tex = self.get_or_request_thumb(path);
                                     let artist_lbl = if artist.trim().is_empty() {
@@ -2743,18 +2769,23 @@ impl MusicPlayerApp {
                                 }
                             });
                         });
-                    self.paint_row_fades(ui, &quick_out, theme.bg_surface);
+                        self.paint_row_fades(ui, &quick_out, theme.bg_surface);
+                    });
                 }
 
                 // Playlists
                 heading(ui, theme, self.tr("home_playlists"));
-                let playlists_out = ScrollArea::horizontal()
-                    .id_salt("home_playlists_scroll")
-                    .auto_shrink([false, true])
-                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 12.0;
+                ui.horizontal(|ui| {
+                    ui.add_space(-20.0);
+                    ui.set_width(card_w);
+                    let playlists_out = ScrollArea::horizontal()
+                        .id_salt("home_playlists_scroll")
+                        .auto_shrink([false, true])
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.add_space(20.0);
+                                ui.spacing_mut().item_spacing.x = 12.0;
                             for pl in &home.playlists {
                                 let tex = pl.art.as_ref().and_then(|p| self.get_or_request_thumb(p));
                                 let sub = self
@@ -2807,7 +2838,8 @@ impl MusicPlayerApp {
                             }
                         });
                     });
-                self.paint_row_fades(ui, &playlists_out, theme.bg_surface);
+                    self.paint_row_fades(ui, &playlists_out, theme.bg_surface);
+                });
 
                 // Recently played
                 if !home.recent.is_empty() {
@@ -2820,13 +2852,17 @@ impl MusicPlayerApp {
                             Some((idx, t.title.clone(), t.artist.clone(), t.path.clone()))
                         })
                         .collect();
-                    let recent_out = ScrollArea::horizontal()
-                        .id_salt("home_recent_scroll")
-                        .auto_shrink([false, true])
-                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 12.0;
+                    ui.horizontal(|ui| {
+                        ui.add_space(-20.0);
+                        ui.set_width(card_w);
+                        let recent_out = ScrollArea::horizontal()
+                            .id_salt("home_recent_scroll")
+                            .auto_shrink([false, true])
+                            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.add_space(20.0);
+                                    ui.spacing_mut().item_spacing.x = 12.0;
                                 for (pos, (_idx, title, artist, path)) in recent_cards.iter().enumerate() {
                                     let tex = self.get_or_request_thumb(path);
                                     let artist_lbl = if artist.trim().is_empty() {
@@ -2851,19 +2887,24 @@ impl MusicPlayerApp {
                                 }
                             });
                         });
-                    self.paint_row_fades(ui, &recent_out, theme.bg_surface);
+                        self.paint_row_fades(ui, &recent_out, theme.bg_surface);
+                    });
                 }
 
                 // Mood mixes
                 if !home.mood_top.is_empty() && self.config.recommendations_enabled {
                     heading(ui, theme, self.tr("home_moods"));
-                    let moods_out = ScrollArea::horizontal()
-                        .id_salt("home_moods_scroll")
-                        .auto_shrink([false, true])
-                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 10.0;
+                    ui.horizontal(|ui| {
+                        ui.add_space(-20.0);
+                        ui.set_width(card_w);
+                        let moods_out = ScrollArea::horizontal()
+                            .id_salt("home_moods_scroll")
+                            .auto_shrink([false, true])
+                            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.add_space(20.0);
+                                    ui.spacing_mut().item_spacing.x = 10.0;
                                 for (mood, _idx, count) in &home.mood_top {
                                     let color = match mood.as_str() {
                                         "energetic" => theme.accent,
@@ -2890,7 +2931,8 @@ impl MusicPlayerApp {
                                 }
                             });
                         });
-                    self.paint_row_fades(ui, &moods_out, theme.bg_surface);
+                        self.paint_row_fades(ui, &moods_out, theme.bg_surface);
+                    });
                 }
 
                 // Detailed recommendations list
@@ -3084,7 +3126,7 @@ impl MusicPlayerApp {
                     bar_card(ui, theme, avail_w, self.tr("home_mood_dist"), &mood_rows, empty);
                     bar_card(ui, theme, avail_w, self.tr("home_audio_taste"), &feat_rows, empty);
                 }
-                ui.add_space(4.0);
+                ui.add_space(16.0);
             });
 
         self.paint_scroll_fades(ui, &home_out, theme.bg_surface);
@@ -3156,6 +3198,7 @@ impl MusicPlayerApp {
                 .replace("{total}", &self.tracks.len().to_string())
         };
 
+        ui.add_space(16.0);
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
@@ -3353,6 +3396,7 @@ impl MusicPlayerApp {
             groups.sort_by_key(|g| !g.primary);
         }
 
+        ui.add_space(16.0);
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
@@ -3482,6 +3526,7 @@ impl MusicPlayerApp {
             .map(|t| Self::track_artist_label(t, self.lang()).to_string())
             .unwrap_or_default();
 
+        ui.add_space(16.0);
         if ui_kit::button(
             ui,
             theme,
@@ -3603,6 +3648,7 @@ impl MusicPlayerApp {
             groups.sort_by_key(|g| !g.primary);
         }
 
+        ui.add_space(16.0);
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
@@ -3720,6 +3766,7 @@ impl MusicPlayerApp {
 
     fn draw_artist_detail_view(&mut self, ui: &mut Ui, artist_name: &str) {
         let theme = self.theme;
+        ui.add_space(16.0);
         if ui_kit::button(
             ui,
             theme,
@@ -4197,6 +4244,7 @@ impl MusicPlayerApp {
 
     fn draw_directories_view(&mut self, ui: &mut Ui) {
         let theme = self.theme;
+        ui.add_space(16.0);
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
