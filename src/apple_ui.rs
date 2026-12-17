@@ -956,6 +956,26 @@ pub fn button(
     variant: ButtonVariant,
     height: f32,
 ) -> Response {
+    button_sized(ui, theme, label, icon, variant, height, None)
+}
+
+pub fn measure_button_width(ui: &Ui, label: &str, icon: Option<Icon>, height: f32) -> f32 {
+    let font = FontId::proportional(if height <= 24.0 { 11.5 } else { 12.5 });
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font, Color32::WHITE);
+    let icon_space = if icon.is_some() { 18.0 } else { 0.0 };
+    let pad_x = if height <= 24.0 { 10.0 } else { 13.0 };
+    (galley.size().x + icon_space + pad_x * 2.0).max(height)
+}
+
+pub fn button_sized(
+    ui: &mut Ui,
+    theme: Theme,
+    label: &str,
+    icon: Option<Icon>,
+    variant: ButtonVariant,
+    height: f32,
+    fixed_width: Option<f32>,
+) -> Response {
     let font = FontId::proportional(if height <= 24.0 { 11.5 } else { 12.5 });
     let fg = match variant {
         ButtonVariant::Primary => Color32::WHITE,
@@ -966,7 +986,8 @@ pub fn button(
     let galley = ui.painter().layout_no_wrap(label.to_string(), font, fg);
     let icon_space = if icon.is_some() { 18.0 } else { 0.0 };
     let pad_x = if height <= 24.0 { 10.0 } else { 13.0 };
-    let desired = Vec2::new((galley.size().x + icon_space + pad_x * 2.0).max(height), height);
+    let natural_w = (galley.size().x + icon_space + pad_x * 2.0).max(height);
+    let desired = Vec2::new(fixed_width.unwrap_or(natural_w).max(natural_w), height);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
 
     if ui.is_rect_visible(rect) {

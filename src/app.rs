@@ -4917,21 +4917,51 @@ impl MusicPlayerApp {
                         .color(theme.text_secondary),
                 );
                 if self.playing_track_idx.is_some() && !self.is_fetching_lyrics {
-                    ui.add_space(14.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-                        if ui_kit::button(ui, theme, self.tr("btn_find_online"), None, ButtonVariant::Primary, 30.0)
-                            .clicked()
+                    ui.add_space(16.0);
+                    let btn_h = 32.0;
+                    let w1 = ui_kit::measure_button_width(ui, self.tr("btn_find_online"), None, btn_h);
+                    let w2 = ui_kit::measure_button_width(ui, self.tr("btn_manual_input"), Some(Icon::Edit), btn_h);
+                    let w3 = ui_kit::measure_button_width(ui, self.tr("btn_open_file"), None, btn_h);
+                    let btn_w = w1.max(w2).max(w3).max(168.0).min(ui.available_width());
+
+                    ui.vertical_centered(|ui| {
+                        ui.spacing_mut().item_spacing.y = 8.0;
+                        if ui_kit::button_sized(
+                            ui,
+                            theme,
+                            self.tr("btn_find_online"),
+                            None,
+                            ButtonVariant::Primary,
+                            btn_h,
+                            Some(btn_w),
+                        )
+                        .clicked()
                         {
                             self.trigger_online_lyrics_fetch();
                         }
-                        if ui_kit::button(ui, theme, self.tr("btn_manual_input"), Some(Icon::Edit), ButtonVariant::Secondary, 30.0)
-                            .clicked()
+                        if ui_kit::button_sized(
+                            ui,
+                            theme,
+                            self.tr("btn_manual_input"),
+                            Some(Icon::Edit),
+                            ButtonVariant::Secondary,
+                            btn_h,
+                            Some(btn_w),
+                        )
+                        .clicked()
                         {
                             self.enter_lyrics_edit_mode();
                         }
-                        if ui_kit::button(ui, theme, self.tr("btn_open_file"), None, ButtonVariant::Secondary, 30.0)
-                            .clicked()
+                        if ui_kit::button_sized(
+                            ui,
+                            theme,
+                            self.tr("btn_open_file"),
+                            None,
+                            ButtonVariant::Secondary,
+                            btn_h,
+                            Some(btn_w),
+                        )
+                        .clicked()
                         {
                             self.load_manual_subtitle();
                         }
