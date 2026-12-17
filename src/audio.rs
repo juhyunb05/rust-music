@@ -1,10 +1,515 @@
 use crate::i18n::{tr, Lang};
-use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink, Source};
+use rodio::{source::SeekError as RodioSeekError, OutputStream, OutputStreamHandle, Sink, Source};
+use std::error::Error as StdError;
+use std::fmt;
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufReader, ErrorKind, Read, Result as IoResult, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
+use symphonia::core::{
+    audio::{AudioBufferRef, SampleBuffer, SignalSpec},
+    codecs::{Decoder as SymphoniaCodecDecoder, DecoderOptions, CODEC_TYPE_NULL},
+    errors::Error as SymphoniaError,
+    formats::{FormatOptions, FormatReader, SeekMode, SeekTo, SeekedTo},
+    io::{MediaSource, MediaSourceStream},
+    meta::MetadataOptions,
+    probe::Hint,
+    units::{self, Time, TimeBase},
+};
+use symphonia::default::{get_codecs, get_probe};
+
+const MAX_DECODE_RETRIES: usize = 3;
+
+#[derive(Debug)]
+struct SimpleSeekError(String);
+
+impl fmt::Display for SimpleSeekError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl StdError for SimpleSeekError {}
+
+fn other_seek_err(msg: impl Into<String>) -> RodioSeekError {
+    RodioSeekError::Other(Box::new(SimpleSeekError(msg.into())))
+}
+
+/// MediaSource wrapper around `BufReader<File>` that caches `byte_len` so
+/// Symphonia's MP3/FLAC/AAC/MP4 demuxers can binary-seek files without a TOC.
+struct SeekableFileSource {
+    inner: BufReader<File>,
+    byte_len: Option<u64>,
+}
+
+impl SeekableFileSource {
+    fn from_file(file: File) -> Self {
+        let byte_len = file.metadata().ok().map(|m| m.len());
+        Self {
+            inner: BufReader::new(file),
+            byte_len,
+        }
+    }
+}
+
+impl MediaSource for SeekableFileSource {
+    fn is_seekable(&self) -> bool {
+        true
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        self.byte_len
+    }
+}
+
+impl Read for SeekableFileSource {
+    fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
+        self.inner.read(buf)
+    }
+}
+
+impl Seek for SeekableFileSource {
+    fn seek(&mut self, pos: SeekFrom) -> IoResult<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+struct ProbedTrack {
+    format: Box<dyn FormatReader>,
+    decoder: Box<dyn SymphoniaCodecDecoder>,
+    track_id: u32,
+    time_base: Option<TimeBase>,
+    total_duration: Option<Time>,
+}
+
+fn probe_file_with(path: &Path, file: File) -> Result<ProbedTrack, String> {
+    let source = SeekableFileSource::from_file(file);
+    let mss = MediaSourceStream::new(Box::new(source), Default::default());
+
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+
+    let format_opts = FormatOptions {
+        enable_gapless: true,
+        ..Default::default()
+    };
+    let probed = get_probe()
+        .format(&hint, mss, &format_opts, &MetadataOptions::default())
+        .map_err(|e| e.to_string())?;
+
+    let track = probed
+        .format
+        .default_track()
+        .filter(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+        .or_else(|| {
+            probed
+                .format
+                .tracks()
+                .iter()
+                .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+        })
+        .ok_or_else(|| "No supported audio track".to_string())?;
+
+    let track_id = track.id;
+    let time_base = track.codec_params.time_base;
+    let total_duration = time_base
+        .zip(track.codec_params.n_frames)
+        .map(|(base, frames)| base.calc_time(frames));
+
+    let decoder = get_codecs()
+        .make(&track.codec_params, &DecoderOptions::default())
+        .map_err(|e| e.to_string())?;
+
+    Ok(ProbedTrack {
+        format: probed.format,
+        decoder,
+        track_id,
+        time_base,
+        total_duration,
+    })
+}
+
+fn is_eof_error(err: &SymphoniaError) -> bool {
+    matches!(err, SymphoniaError::IoError(e) if e.kind() == ErrorKind::UnexpectedEof)
+}
+
+fn time_to_duration(t: Time) -> Duration {
+    let nanos = (t.frac.clamp(0.0, 0.999_999_999) * 1_000_000_000.0) as u32;
+    Duration::new(t.seconds, nanos)
+}
+
+fn copy_sample_buffer(decoded: AudioBufferRef<'_>, spec: &SignalSpec) -> SampleBuffer<i16> {
+    let duration = units::Duration::from(decoded.capacity() as u64);
+    let mut buffer = SampleBuffer::<i16>::new(duration, *spec);
+    buffer.copy_interleaved_ref(decoded);
+    buffer
+}
+
+struct SymphoniaSource {
+    path: PathBuf,
+    format: Box<dyn FormatReader>,
+    decoder: Box<dyn SymphoniaCodecDecoder>,
+    track_id: u32,
+    time_base: Option<TimeBase>,
+    total_duration: Option<Time>,
+    buffer: SampleBuffer<i16>,
+    spec: SignalSpec,
+    current_frame_offset: usize,
+    finished: bool,
+}
+
+impl SymphoniaSource {
+    fn open_file(path: &Path, file: File) -> Result<Self, String> {
+        let mut probed = probe_file_with(path, file)?;
+        let mut decode_errors = 0usize;
+        let decoded = loop {
+            let packet = match probed.format.next_packet() {
+                Ok(packet) => packet,
+                Err(e) if is_eof_error(&e) => {
+                    let last = probed.decoder.last_decoded();
+                    let spec = last.spec().to_owned();
+                    let buffer = SampleBuffer::<i16>::new(0, spec);
+                    return Ok(Self {
+                        path: path.to_path_buf(),
+                        format: probed.format,
+                        decoder: probed.decoder,
+                        track_id: probed.track_id,
+                        time_base: probed.time_base,
+                        total_duration: probed.total_duration,
+                        buffer,
+                        spec,
+                        current_frame_offset: 0,
+                        finished: true,
+                    });
+                }
+                Err(e) => return Err(e.to_string()),
+            };
+
+            if packet.track_id() != probed.track_id {
+                continue;
+            }
+
+            match probed.decoder.decode(&packet) {
+                Ok(decoded) => break decoded,
+                Err(SymphoniaError::ResetRequired) if decode_errors < MAX_DECODE_RETRIES => {
+                    decode_errors += 1;
+                    probed.decoder.reset();
+                }
+                Err(SymphoniaError::DecodeError(_)) if decode_errors < MAX_DECODE_RETRIES => {
+                    decode_errors += 1;
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        };
+
+        let spec = decoded.spec().to_owned();
+        let buffer = copy_sample_buffer(decoded, &spec);
+
+        Ok(Self {
+            path: path.to_path_buf(),
+            format: probed.format,
+            decoder: probed.decoder,
+            track_id: probed.track_id,
+            time_base: probed.time_base,
+            total_duration: probed.total_duration,
+            buffer,
+            spec,
+            current_frame_offset: 0,
+            finished: false,
+        })
+    }
+
+    fn decode_next_packet_from(
+        format: &mut dyn FormatReader,
+        decoder: &mut dyn SymphoniaCodecDecoder,
+        track_id: u32,
+        first_packet: symphonia::core::formats::Packet,
+    ) -> Result<Option<(SignalSpec, SampleBuffer<i16>)>, SymphoniaError> {
+        let mut decode_errors = 0usize;
+        let mut packet = first_packet;
+        loop {
+            match decoder.decode(&packet) {
+                Ok(decoded) => {
+                    let spec = decoded.spec().to_owned();
+                    let buf = copy_sample_buffer(decoded, &spec);
+                    return Ok(Some((spec, buf)));
+                }
+                Err(SymphoniaError::ResetRequired) if decode_errors < MAX_DECODE_RETRIES => {
+                    decode_errors += 1;
+                    decoder.reset();
+                }
+                Err(SymphoniaError::DecodeError(_)) if decode_errors < MAX_DECODE_RETRIES => {
+                    decode_errors += 1;
+                    loop {
+                        match format.next_packet() {
+                            Ok(next) if next.track_id() == track_id => {
+                                packet = next;
+                                break;
+                            }
+                            Ok(_) => continue,
+                            Err(e) if is_eof_error(&e) => return Ok(None),
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn refine_position(
+        &mut self,
+        seek_res: SeekedTo,
+        channel_offset: usize,
+    ) -> Result<(), RodioSeekError> {
+        let mut samples_to_pass = seek_res.required_ts.saturating_sub(seek_res.actual_ts);
+        let target_packet = loop {
+            let candidate = match self.format.next_packet() {
+                Ok(p) => p,
+                Err(e) if is_eof_error(&e) => {
+                    self.buffer = SampleBuffer::<i16>::new(0, self.spec);
+                    self.current_frame_offset = 0;
+                    self.finished = true;
+                    return Ok(());
+                }
+                Err(e) => return Err(other_seek_err(e.to_string())),
+            };
+            if candidate.track_id() != self.track_id {
+                continue;
+            }
+            if candidate.dur() > samples_to_pass {
+                break candidate;
+            }
+            samples_to_pass -= candidate.dur();
+        };
+
+        match Self::decode_next_packet_from(
+            self.format.as_mut(),
+            self.decoder.as_mut(),
+            self.track_id,
+            target_packet,
+        ) {
+            Ok(Some((spec, buf))) => {
+                self.spec = spec;
+                self.buffer = buf;
+                let ch = self.channels().max(1) as usize;
+                let offset = samples_to_pass as usize * ch + channel_offset;
+                self.current_frame_offset = offset.min(self.buffer.len());
+                self.finished = false;
+                Ok(())
+            }
+            Ok(None) => {
+                self.buffer = SampleBuffer::<i16>::new(0, self.spec);
+                self.current_frame_offset = 0;
+                self.finished = true;
+                Ok(())
+            }
+            Err(e) => Err(other_seek_err(e.to_string())),
+        }
+    }
+
+    /// Universal fallback when `FormatReader::seek` fails (e.g. ForwardOnly or
+    /// missing seek index): reopen from byte 0 and skip packet headers to `pos`.
+    fn seek_by_packet_scan(
+        &mut self,
+        target_time: Time,
+        channel_offset: usize,
+    ) -> Result<(), RodioSeekError> {
+        let file = File::open(&self.path).map_err(|e| other_seek_err(e.to_string()))?;
+        let mut probed = probe_file_with(&self.path, file).map_err(other_seek_err)?;
+        let target_ts = probed
+            .time_base
+            .map(|tb| tb.calc_timestamp(target_time))
+            .unwrap_or_else(|| {
+                let secs = target_time.seconds as f64 + target_time.frac;
+                (secs * self.spec.rate as f64).round().max(0.0) as u64
+            });
+
+        let mut elapsed_ts = 0u64;
+        let target_packet = loop {
+            let candidate = match probed.format.next_packet() {
+                Ok(p) => p,
+                Err(e) if is_eof_error(&e) => {
+                    self.format = probed.format;
+                    self.decoder = probed.decoder;
+                    self.track_id = probed.track_id;
+                    self.time_base = probed.time_base;
+                    self.buffer = SampleBuffer::<i16>::new(0, self.spec);
+                    self.current_frame_offset = 0;
+                    self.finished = true;
+                    return Ok(());
+                }
+                Err(e) => return Err(other_seek_err(e.to_string())),
+            };
+            if candidate.track_id() != probed.track_id {
+                continue;
+            }
+            let dur = candidate.dur();
+            if dur > 0 {
+                if elapsed_ts.saturating_add(dur) > target_ts {
+                    break candidate;
+                }
+                elapsed_ts = elapsed_ts.saturating_add(dur);
+            } else if candidate.ts() >= target_ts {
+                break candidate;
+            }
+        };
+
+        let samples_to_pass = target_ts.saturating_sub(elapsed_ts);
+        match Self::decode_next_packet_from(
+            probed.format.as_mut(),
+            probed.decoder.as_mut(),
+            probed.track_id,
+            target_packet,
+        ) {
+            Ok(Some((spec, buf))) => {
+                self.format = probed.format;
+                self.decoder = probed.decoder;
+                self.track_id = probed.track_id;
+                self.time_base = probed.time_base;
+                self.spec = spec;
+                self.buffer = buf;
+                let ch = self.channels().max(1) as usize;
+                let offset = samples_to_pass as usize * ch + channel_offset;
+                self.current_frame_offset = offset.min(self.buffer.len());
+                self.finished = false;
+                Ok(())
+            }
+            Ok(None) => {
+                self.format = probed.format;
+                self.decoder = probed.decoder;
+                self.track_id = probed.track_id;
+                self.time_base = probed.time_base;
+                self.buffer = SampleBuffer::<i16>::new(0, self.spec);
+                self.current_frame_offset = 0;
+                self.finished = true;
+                Ok(())
+            }
+            Err(e) => Err(other_seek_err(e.to_string())),
+        }
+    }
+
+    fn try_format_seek(
+        &mut self,
+        mode: SeekMode,
+        time: Time,
+        channel_offset: usize,
+    ) -> Result<(), RodioSeekError> {
+        let seek_res = self
+            .format
+            .seek(
+                mode,
+                SeekTo::Time {
+                    time,
+                    track_id: Some(self.track_id),
+                },
+            )
+            .map_err(|e| other_seek_err(e.to_string()))?;
+        self.decoder.reset();
+        self.refine_position(seek_res, channel_offset)
+    }
+}
+
+impl Iterator for SymphoniaSource {
+    type Item = i16;
+
+    #[inline]
+    fn next(&mut self) -> Option<i16> {
+        if self.finished {
+            return None;
+        }
+        while self.current_frame_offset >= self.buffer.len() {
+            let next_pkt = loop {
+                match self.format.next_packet() {
+                    Ok(p) if p.track_id() == self.track_id => break p,
+                    Ok(_) => continue,
+                    Err(_) => {
+                        self.finished = true;
+                        return None;
+                    }
+                }
+            };
+            match Self::decode_next_packet_from(
+                self.format.as_mut(),
+                self.decoder.as_mut(),
+                self.track_id,
+                next_pkt,
+            ) {
+                Ok(Some((spec, buf))) => {
+                    self.spec = spec;
+                    self.buffer = buf;
+                    self.current_frame_offset = 0;
+                }
+                Ok(None) | Err(_) => {
+                    self.finished = true;
+                    return None;
+                }
+            }
+        }
+
+        let sample = self.buffer.samples()[self.current_frame_offset];
+        self.current_frame_offset += 1;
+        Some(sample)
+    }
+}
+
+impl Source for SymphoniaSource {
+    #[inline]
+    fn current_frame_len(&self) -> Option<usize> {
+        if self.finished {
+            Some(0)
+        } else {
+            let rem = self
+                .buffer
+                .samples()
+                .len()
+                .saturating_sub(self.current_frame_offset);
+            if rem > 0 {
+                Some(rem)
+            } else {
+                Some(self.buffer.samples().len().max(1))
+            }
+        }
+    }
+
+    #[inline]
+    fn channels(&self) -> u16 {
+        self.spec.channels.count() as u16
+    }
+
+    #[inline]
+    fn sample_rate(&self) -> u32 {
+        self.spec.rate
+    }
+
+    #[inline]
+    fn total_duration(&self) -> Option<Duration> {
+        self.total_duration.map(time_to_duration)
+    }
+
+    fn try_seek(&mut self, pos: Duration) -> Result<(), RodioSeekError> {
+        let clamped_pos = match self.total_duration() {
+            Some(dur) if dur > Duration::from_millis(10) && pos >= dur.saturating_sub(Duration::from_millis(5)) => {
+                dur.saturating_sub(Duration::from_millis(5))
+            }
+            _ => pos,
+        };
+        let time: Time = clamped_pos.as_secs_f64().into();
+        let ch = self.channels().max(1) as usize;
+        let channel_offset = self.current_frame_offset % ch;
+
+        if self.try_format_seek(SeekMode::Accurate, time, channel_offset).is_ok() {
+            return Ok(());
+        }
+        if self.try_format_seek(SeekMode::Coarse, time, channel_offset).is_ok() {
+            return Ok(());
+        }
+        self.seek_by_packet_scan(time, channel_offset)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlaybackState {
@@ -137,9 +642,8 @@ impl AudioEngine {
 
         let file = File::open(path)
             .map_err(|e| tr(self.lang, "err_open").replace("{msg}", &e.to_string()))?;
-        let reader = BufReader::new(file);
-        let source = Decoder::new(reader)
-            .map_err(|e| tr(self.lang, "err_decode").replace("{msg}", &e.to_string()))?;
+        let source = SymphoniaSource::open_file(path, file)
+            .map_err(|e| tr(self.lang, "err_decode").replace("{msg}", &e))?;
         let decoded_dur = source.total_duration().map(|d| d.as_secs_f64());
 
         let sink = Sink::try_new(handle)
@@ -261,5 +765,81 @@ impl AudioEngine {
             }
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn write_test_wav(path: &Path, sample_rate: u32, secs: f32) {
+        let num_samples = (sample_rate as f32 * secs) as u32;
+        let data_bytes = num_samples * 2;
+        let mut f = File::create(path).unwrap();
+        f.write_all(b"RIFF").unwrap();
+        f.write_all(&(36 + data_bytes).to_le_bytes()).unwrap();
+        f.write_all(b"WAVEfmt ").unwrap();
+        f.write_all(&16u32.to_le_bytes()).unwrap();
+        f.write_all(&1u16.to_le_bytes()).unwrap(); // PCM
+        f.write_all(&1u16.to_le_bytes()).unwrap(); // mono
+        f.write_all(&sample_rate.to_le_bytes()).unwrap();
+        f.write_all(&(sample_rate * 2).to_le_bytes()).unwrap();
+        f.write_all(&2u16.to_le_bytes()).unwrap();
+        f.write_all(&16u16.to_le_bytes()).unwrap();
+        f.write_all(b"data").unwrap();
+        f.write_all(&data_bytes.to_le_bytes()).unwrap();
+        for i in 0..num_samples {
+            // Encode sample index smoothly in amplitude ramp so seek position is testable
+            let s = ((i as f32 / num_samples as f32) * 30000.0) as i16;
+            f.write_all(&s.to_le_bytes()).unwrap();
+        }
+    }
+
+    #[test]
+    fn seekable_file_source_reports_byte_len() {
+        let p = std::env::temp_dir().join("nt_music_player_test_bytelen.wav");
+        write_test_wav(&p, 44100, 0.5);
+        let f = File::open(&p).unwrap();
+        let src = SeekableFileSource::from_file(f);
+        assert!(src.is_seekable());
+        assert_eq!(src.byte_len(), Some(44 + 22050 * 2));
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn symphonia_source_seeks_forward_backward_and_end_without_error() {
+        let p = std::env::temp_dir().join("nt_music_player_test_seek.wav");
+        write_test_wav(&p, 44100, 2.0);
+        let mut src = SymphoniaSource::open_file(&p, File::open(&p).unwrap()).unwrap();
+        assert_eq!(src.channels(), 1);
+        assert_eq!(src.sample_rate(), 44100);
+        let dur = src.total_duration().unwrap();
+        assert!((dur.as_secs_f64() - 2.0).abs() < 0.02, "dur={dur:?}");
+
+        // Forward seek to 1.2s
+        src.try_seek(Duration::from_millis(1200)).unwrap();
+        let s1 = src.next().unwrap();
+        assert!(s1 > 15000, "expected ramp sample past 50%, got {s1}");
+
+        // Backward seek to 0.2s
+        src.try_seek(Duration::from_millis(200)).unwrap();
+        let s2 = src.next().unwrap();
+        assert!(s2 < 5000, "expected ramp sample near 10%, got {s2}");
+
+        // Seek right at/past end should succeed gracefully without error
+        src.try_seek(Duration::from_millis(1999)).unwrap();
+        src.try_seek(Duration::from_secs(5)).unwrap();
+
+        // Direct fallback packet-scan seek forward & backward
+        src.seek_by_packet_scan(1.5f64.into(), 0).unwrap();
+        let s3 = src.next().unwrap();
+        assert!(s3 > 20000, "expected ramp sample past 75%, got {s3}");
+
+        src.seek_by_packet_scan(0.1f64.into(), 0).unwrap();
+        let s4 = src.next().unwrap();
+        assert!(s4 < 3000, "expected ramp sample near 5%, got {s4}");
+
+        let _ = std::fs::remove_file(&p);
     }
 }
