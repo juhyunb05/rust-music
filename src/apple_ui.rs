@@ -167,7 +167,6 @@ pub enum Icon {
     Close,
     Plus,
     Refresh,
-    FileAudio,
     Shuffle,
     Repeat,
     RepeatOne,
@@ -288,19 +287,6 @@ pub fn paint_icon(painter: &egui::Painter, center: Pos2, size: f32, icon: Icon, 
             );
             painter.line_segment([tip, tip + Vec2::new(-r * 0.34, 0.0)], st);
             painter.line_segment([tip, tip + Vec2::new(0.0, -r * 0.34)], st);
-        }
-        Icon::FileAudio => {
-            let box_r = Rect::from_center_size(center, Vec2::new(r * 1.15, r * 1.4));
-            painter.rect_stroke(box_r, CornerRadius::same(2), st, StrokeKind::Inside);
-            painter.circle_filled(Pos2::new(center.x - r * 0.08, center.y + r * 0.24), r * 0.16, color);
-            painter.line_segment(
-                [Pos2::new(center.x + r * 0.06, center.y + r * 0.24), Pos2::new(center.x + r * 0.06, center.y - r * 0.28)],
-                st,
-            );
-            painter.line_segment(
-                [Pos2::new(center.x + r * 0.06, center.y - r * 0.28), Pos2::new(center.x + r * 0.30, center.y - r * 0.18)],
-                st,
-            );
         }
         Icon::Shuffle => {
             let x0 = center.x - r * 0.68;

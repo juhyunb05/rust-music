@@ -14,6 +14,14 @@ impl Default for RepeatMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeMode {
+    Light,
+    Dark,
+    System,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub directories: Vec<PathBuf>,
@@ -31,16 +39,46 @@ pub struct AppConfig {
     pub right_panel_width: f32,
     #[serde(default = "default_true")]
     pub dark_mode: bool,
+    #[serde(default)]
+    pub theme_mode: Option<ThemeMode>,
     #[serde(default = "default_true")]
     pub auto_fetch_synced_lyrics: bool,
     #[serde(default)]
     pub liked_paths: Vec<PathBuf>,
     #[serde(default = "default_lang")]
     pub language: String,
+    #[serde(default)]
+    pub always_on_top: bool,
+    #[serde(default = "default_ui_scale")]
+    pub ui_scale: f32,
+    #[serde(default = "default_seek_step")]
+    pub seek_step_secs: f64,
+    #[serde(default)]
+    pub resume_last_track: bool,
+    #[serde(default)]
+    pub last_track_path: Option<PathBuf>,
+    #[serde(default = "default_true")]
+    pub scan_on_startup: bool,
+    #[serde(default = "default_true")]
+    pub likes_autosync: bool,
+    #[serde(default)]
+    pub lyrics_sync_offset_ms: i64,
+    #[serde(default = "default_true")]
+    pub recommendations_enabled: bool,
+    #[serde(default = "default_true")]
+    pub record_history: bool,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_ui_scale() -> f32 {
+    1.0
+}
+
+fn default_seek_step() -> f64 {
+    5.0
 }
 
 fn default_lang() -> String {
@@ -69,9 +107,20 @@ impl Default for AppConfig {
             sidebar_width: default_sidebar_width(),
             right_panel_width: default_right_panel_width(),
             dark_mode: true,
+            theme_mode: None,
             auto_fetch_synced_lyrics: true,
             liked_paths: Vec::new(),
             language: default_lang(),
+            always_on_top: false,
+            ui_scale: default_ui_scale(),
+            seek_step_secs: default_seek_step(),
+            resume_last_track: false,
+            last_track_path: None,
+            scan_on_startup: true,
+            likes_autosync: true,
+            lyrics_sync_offset_ms: 0,
+            recommendations_enabled: true,
+            record_history: true,
         }
     }
 }

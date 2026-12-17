@@ -1,11 +1,11 @@
 use crate::i18n::{tr, Lang};
 use crate::apple_ui::{self as ui_kit, ButtonVariant, Icon, Theme};
 use crate::audio::{AudioEngine, PlaybackState};
-use crate::config::{default_right_panel_width, default_sidebar_width, AppConfig, RepeatMode};
+use crate::config::{default_right_panel_width, default_sidebar_width, AppConfig, RepeatMode, ThemeMode};
 use crate::metadata::{
-    format_duration, load_album_art_rgba, load_library_cache_streaming, matches_text_query, rename_track_files,
-    save_embedded_lyrics, save_library_cache_async, save_track_metadata, scan_directories_async,
-    EditableMetadata, ScanMessage, Track,
+    format_duration, library_cache_path, load_album_art_rgba, load_library_cache_streaming, matches_text_query,
+    rename_track_files, save_embedded_lyrics, save_library_cache_async, save_track_metadata,
+    scan_directories_async, EditableMetadata, ScanMessage, Track,
 };
 use crate::playlists::{
     create_wpl_playlist, default_playlists_dir, delete_playlist_file, load_all_playlists,
@@ -128,6 +128,16 @@ impl PlaybackHistory {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsTab {
+    General,
+    Playback,
+    Library,
+    Lyrics,
+    Data,
+    About,
+}
+
 pub struct MusicPlayerApp {
     hwnd: Option<isize>,
     config: AppConfig,
@@ -186,6 +196,10 @@ pub struct MusicPlayerApp {
     show_new_playlist_modal: bool,
     new_playlist_name: String,
     pending_playlist_track: Option<PathBuf>,
+    show_settings: bool,
+    settings_tab: SettingsTab,
+    confirm_reset_settings: bool,
+    pending_resume_track: bool,
 
     // Transient toast notification (text, created_at)
     toast: Option<(String, Instant)>,
@@ -233,9 +247,21 @@ enum StartupMsg {
 
 impl MusicPlayerApp {
     pub fn new(cc: &eframe::CreationContext<'_>, hwnd: Option<isize>) -> Self {
-        let config = AppConfig::load();
-        let theme = Theme::from_dark(config.dark_mode);
+        let mut config = AppConfig::load();
+        let dark_mode = match config.theme_mode {
+            Some(ThemeMode::Dark) => true,
+            Some(ThemeMode::Light) => false,
+            Some(ThemeMode::System) => cc
+                .egui_ctx
+                .system_theme()
+                .map(|t| t == egui::Theme::Dark)
+                .unwrap_or(config.dark_mode),
+            None => config.dark_mode,
+        };
+        config.dark_mode = dark_mode;
+        let theme = Theme::from_dark(dark_mode);
         ui_kit::apply_style(&cc.egui_ctx, theme);
+        cc.egui_ctx.set_zoom_factor(config.ui_scale.clamp(0.8, 1.4));
 
         let audio = AudioEngine::new(config.volume, Lang::from_code(&config.language));
         let init_notice = audio
@@ -243,9 +269,9 @@ impl MusicPlayerApp {
             .map(|e| e.to_string())
             .unwrap_or_else(|| tr(Lang::from_code(&config.language), "status_ready").to_string());
 
-        let pending_startup_scan = !config.directories.is_empty();
+        let load_tracks = !config.directories.is_empty();
+        let pending_startup_scan = load_tracks && config.scan_on_startup;
         let (tx, rx) = mpsc::channel();
-        let load_tracks = pending_startup_scan;
         std::thread::spawn(move || {
             let playlists = load_all_playlists();
             if load_tracks {
@@ -281,6 +307,9 @@ impl MusicPlayerApp {
         let analysis = AnalysisStore::load();
         let history = ListeningHistory::load();
         let now = Instant::now();
+        let startup_always_on_top = config.always_on_top;
+        let startup_resume_track = config.resume_last_track && config.last_track_path.is_some();
+        let startup_subtitle_offset_ms = config.lyrics_sync_offset_ms;
 
         Self {
             hwnd,
@@ -308,7 +337,7 @@ impl MusicPlayerApp {
             is_seeking: false,
             seek_preview_secs: 0.0,
             subtitles: SubtitleTrack::default(),
-            subtitle_offset_ms: 0,
+            subtitle_offset_ms: startup_subtitle_offset_ms,
             last_active_sub_idx: None,
             lyrics_rx: None,
             is_fetching_lyrics: false,
@@ -322,6 +351,10 @@ impl MusicPlayerApp {
             meta_draft: EditableMetadata::default(),
             is_editing_meta: false,
             show_new_playlist_modal: false,
+            show_settings: false,
+            settings_tab: SettingsTab::General,
+            confirm_reset_settings: false,
+            pending_resume_track: startup_resume_track,
             new_playlist_name: String::new(),
             pending_playlist_track: None,
             toast: None,
@@ -349,7 +382,7 @@ impl MusicPlayerApp {
             active_view: ActiveView::Home,
             right_panel_tab: RightPanelTab::Lyrics,
             now_playing_expanded: false,
-            always_on_top: false,
+            always_on_top: startup_always_on_top,
             show_search_help: false,
             status_notice: if pending_startup_scan { loading_notice } else { init_notice },
             focus_search_requested: false,
@@ -364,12 +397,32 @@ impl MusicPlayerApp {
     }
 
     fn toggle_theme(&mut self, ctx: &egui::Context) {
-        self.config.dark_mode = !self.config.dark_mode;
-        self.theme = Theme::from_dark(self.config.dark_mode);
+        let dark = !self.config.dark_mode;
+        self.config.theme_mode = Some(if dark { ThemeMode::Dark } else { ThemeMode::Light });
+        self.apply_theme(ctx, dark);
+        self.config.save();
+    }
+
+    fn apply_theme(&mut self, ctx: &egui::Context, dark: bool) {
+        self.config.dark_mode = dark;
+        self.theme = Theme::from_dark(dark);
         ui_kit::apply_style(ctx, self.theme);
         if let Some(h) = self.hwnd {
-            crate::set_windows_window_border(h, self.config.dark_mode);
+            crate::set_windows_window_border(h, dark);
         }
+    }
+
+    fn set_theme_mode(&mut self, ctx: &egui::Context, mode: ThemeMode) {
+        self.config.theme_mode = Some(mode);
+        let dark = match mode {
+            ThemeMode::Dark => true,
+            ThemeMode::Light => false,
+            ThemeMode::System => ctx
+                .system_theme()
+                .map(|t| t == egui::Theme::Dark)
+                .unwrap_or(self.config.dark_mode),
+        };
+        self.apply_theme(ctx, dark);
         self.config.save();
     }
 
@@ -399,7 +452,9 @@ impl MusicPlayerApp {
             self.show_toast(self.tr("like_added"));
         }
         self.config.save();
-        sync_favorites_wpl(&self.config.liked_paths);
+        if self.config.likes_autosync {
+            sync_favorites_wpl(&self.config.liked_paths);
+        }
         self.home_dirty = true;
         if self.active_view == ActiveView::Likes {
             self.rebuild_filter();
@@ -536,6 +591,7 @@ impl MusicPlayerApp {
             self.status_notice = self
                 .tr("status_library_ready")
                 .replace("{count}", &self.tracks.len().to_string());
+            self.try_resume_last_track();
         }
     }
 
@@ -562,6 +618,7 @@ impl MusicPlayerApp {
     fn poll_startup_library_load(&mut self) {
         let mut batch_added = false;
         let mut logged_batch = false;
+        let mut startup_done = false;
         while let Some(msg) = self.library_load_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
             match msg {
                 StartupMsg::Batch(batch) => {
@@ -583,6 +640,8 @@ impl MusicPlayerApp {
                     if self.pending_startup_scan {
                         self.pending_startup_scan = false;
                         self.start_rescan();
+                    } else {
+                        startup_done = true;
                     }
                 }
             }
@@ -591,6 +650,25 @@ impl MusicPlayerApp {
             self.rebuild_filter();
             self.home_dirty = true;
             self.schedule_analysis();
+        }
+        if startup_done {
+            self.try_resume_last_track();
+        }
+    }
+
+    fn try_resume_last_track(&mut self) {
+        if !self.pending_resume_track {
+            return;
+        }
+        self.pending_resume_track = false;
+        if !self.config.resume_last_track {
+            return;
+        }
+        let Some(path) = self.config.last_track_path.clone() else {
+            return;
+        };
+        if let Some(idx) = self.tracks.iter().position(|t| paths_equal(&t.path, &path)) {
+            self.play_track_index(idx);
         }
     }
 
@@ -660,6 +738,11 @@ impl MusicPlayerApp {
     /// Accumulate listening time, credit plays after enough listening and track skips.
     fn tick_listening(&mut self) {
         let now = Instant::now();
+        if !self.config.record_history {
+            self.listen_last_tick = now;
+            self.listen_session = ListenSession::default();
+            return;
+        }
         let now_unix = recommend::now_unix();
         let cur_key = match self.audio.state() {
             PlaybackState::Stopped => None,
@@ -836,7 +919,7 @@ impl MusicPlayerApp {
             if still_same_track {
                 if let Some(synced) = res.track {
                     self.subtitles = synced;
-                    self.subtitle_offset_ms = 0;
+                    self.subtitle_offset_ms = self.config.lyrics_sync_offset_ms;
                     self.reset_active_lyric();
                 }
                 self.show_toast(res.message);
@@ -879,29 +962,6 @@ impl MusicPlayerApp {
         }
     }
 
-    fn open_single_audio_file(&mut self) {
-        if let Some(file) = rfd::FileDialog::new()
-            .set_title(self.tr("dlg_open_audio"))
-            .add_filter(
-                self.tr("filter_audio"),
-                &["mp3", "flac", "wav", "ogg", "oga", "opus", "m4a", "aac", "aiff", "mp4"],
-            )
-            .pick_file()
-        {
-            let idx = if let Some(existing) = self.tracks.iter().position(|t| paths_equal(&t.path, &file)) {
-                existing
-            } else {
-                let track = Track::from_path(&file);
-                self.tracks.push(track);
-                self.rebuild_filter();
-                self.home_dirty = true;
-                self.schedule_analysis();
-                self.tracks.len() - 1
-            };
-            self.play_track_index(idx);
-        }
-    }
-
     fn load_manual_subtitle(&mut self) {
         if let Some(file) = rfd::FileDialog::new()
             .set_title(self.tr("dlg_open_lyrics"))
@@ -913,7 +973,7 @@ impl MusicPlayerApp {
                 Ok(track) => {
                     let count = track.lines.len();
                     self.subtitles = track;
-                    self.subtitle_offset_ms = 0;
+                    self.subtitle_offset_ms = self.config.lyrics_sync_offset_ms;
                     self.reset_active_lyric();
                     self.lyrics_mode = LyricsMode::View;
                     self.show_toast(self.tr("toast_lyrics_loaded").replace("{count}", &count.to_string()));
@@ -1132,9 +1192,11 @@ impl MusicPlayerApp {
                     HistoryOp::MoveTo(pos) => self.play_history.set_cursor(pos),
                     HistoryOp::Keep => {}
                 }
+                self.config.last_track_path = Some(track.path.clone());
+                self.config.save();
                 self.subtitles =
                     load_subtitles_for_track(&track.path, track.embedded_lyrics.as_deref());
-                self.subtitle_offset_ms = 0;
+                self.subtitle_offset_ms = self.config.lyrics_sync_offset_ms;
                 self.reset_active_lyric();
                 self.lyrics_rx = None;
                 self.is_fetching_lyrics = false;
@@ -1383,7 +1445,7 @@ impl MusicPlayerApp {
                     SubtitleSource::EmbeddedUnsynced
                 };
                 self.subtitles = track_sub;
-                self.subtitle_offset_ms = 0;
+                self.subtitle_offset_ms = self.config.lyrics_sync_offset_ms;
                 self.reset_active_lyric();
                 self.show_toast(self.tr("toast_lyrics_saved_meta"));
                 true
@@ -1462,7 +1524,7 @@ impl MusicPlayerApp {
             }
         }
         self.subtitles = track_sub;
-        self.subtitle_offset_ms = 0;
+        self.subtitle_offset_ms = self.config.lyrics_sync_offset_ms;
         self.reset_active_lyric();
         self.lyrics_mode = LyricsMode::View;
     }
@@ -1472,7 +1534,9 @@ impl MusicPlayerApp {
             self.focus_search_requested = true;
         }
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
-            if self.show_new_playlist_modal {
+            if self.show_settings {
+                self.show_settings = false;
+            } else if self.show_new_playlist_modal {
                 self.show_new_playlist_modal = false;
                 self.pending_playlist_track = None;
             } else if self.show_search_help {
@@ -1492,10 +1556,12 @@ impl MusicPlayerApp {
             self.toggle_play_pause_or_start();
         }
         if ctx.input(|i| i.key_pressed(Key::ArrowRight)) {
-            let _ = self.audio.seek((self.audio.position_secs() + 5.0).max(0.0));
+            let step = self.config.seek_step_secs.max(1.0);
+            let _ = self.audio.seek((self.audio.position_secs() + step).max(0.0));
         }
         if ctx.input(|i| i.key_pressed(Key::ArrowLeft)) {
-            let _ = self.audio.seek((self.audio.position_secs() - 5.0).max(0.0));
+            let step = self.config.seek_step_secs.max(1.0);
+            let _ = self.audio.seek((self.audio.position_secs() - step).max(0.0));
         }
         if ctx.input(|i| i.key_pressed(Key::ArrowUp)) {
             let v = (self.audio.volume() + 0.05).min(1.0);
@@ -1686,6 +1752,8 @@ impl MusicPlayerApp {
             .clicked()
         {
             self.always_on_top = !self.always_on_top;
+            self.config.always_on_top = self.always_on_top;
+            self.config.save();
             let lvl = if self.always_on_top {
                 WindowLevel::AlwaysOnTop
             } else {
@@ -2035,28 +2103,16 @@ impl MusicPlayerApp {
             if ui_kit::button(
                 ui,
                 theme,
-                self.tr("btn_open_file"),
-                Some(Icon::FileAudio),
+                self.tr("btn_settings"),
+                Some(Icon::Sliders),
                 ButtonVariant::Ghost,
                 28.0,
             )
             .clicked()
             {
-                self.open_single_audio_file();
+                self.show_settings = true;
             }
         });
-        if ui_kit::button(
-            &mut bot_ui,
-            theme,
-            self.tr("btn_add_folder"),
-            Some(Icon::Plus),
-            ButtonVariant::Secondary,
-            32.0,
-        )
-        .clicked()
-        {
-            self.add_directory();
-        }
     }
 
     /// Elevated borderless rounded content surface
@@ -2394,11 +2450,11 @@ impl MusicPlayerApp {
             mood: String,
             reason: String,
         }
-        let rec_rows: Vec<RecRow> = home
-            .recs
-            .iter()
-            .take(12)
-            .filter_map(|rec| {
+        let rec_rows: Vec<RecRow> = if self.config.recommendations_enabled {
+            home.recs
+                .iter()
+                .take(12)
+                .filter_map(|rec| {
                 let t = self.tracks.get(rec.track_idx)?;
                 Some(RecRow {
                     idx: rec.track_idx,
@@ -2416,7 +2472,10 @@ impl MusicPlayerApp {
                     reason: self.reason_text(&rec.reason),
                 })
             })
-            .collect();
+            .collect()
+        } else {
+            Vec::new()
+        };
 
         ScrollArea::vertical()
             .id_salt("home_scroll")
@@ -2441,7 +2500,7 @@ impl MusicPlayerApp {
                         );
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if !home.recs.is_empty() {
+                        if !home.recs.is_empty() && self.config.recommendations_enabled {
                             if ui_kit::button(
                                 ui,
                                 theme,
@@ -2487,7 +2546,7 @@ impl MusicPlayerApp {
                 }
 
                 // Quick picks
-                if !home.recs.is_empty() {
+                if !home.recs.is_empty() && self.config.recommendations_enabled {
                     heading(ui, theme, self.tr("home_quick_picks"));
                     let picks: Vec<(usize, String, String, PathBuf)> = home
                         .recs
@@ -2643,7 +2702,7 @@ impl MusicPlayerApp {
                 }
 
                 // Mood mixes
-                if !home.mood_top.is_empty() {
+                if !home.mood_top.is_empty() && self.config.recommendations_enabled {
                     heading(ui, theme, self.tr("home_moods"));
                     ScrollArea::horizontal()
                         .id_salt("home_moods_scroll")
@@ -4298,7 +4357,9 @@ impl MusicPlayerApp {
                                         }
                                     }
                                     self.config.save();
-                                    sync_favorites_wpl(&self.config.liked_paths);
+                                    if self.config.likes_autosync {
+                                        sync_favorites_wpl(&self.config.liked_paths);
+                                    }
                                 }
                                 final_path = dest;
                             }
@@ -5777,6 +5838,650 @@ impl MusicPlayerApp {
         }
     }
 
+    fn draw_settings_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_settings {
+            return;
+        }
+        let theme = self.theme;
+        let modal_frame = egui::Frame::NONE
+            .fill(theme.bg_surface)
+            .corner_radius(CornerRadius::same(16))
+            .inner_margin(egui::Margin::same(20))
+            .stroke(egui::Stroke::new(1.0_f32, theme.separator));
+        egui::Window::new("settings_modal")
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .frame(modal_frame)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_min_width(640.0);
+                ui.set_min_height(440.0);
+                ui.spacing_mut().item_spacing.y = 12.0;
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(self.tr("settings_title"))
+                            .size(18.0)
+                            .strong()
+                            .color(theme.text_primary),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui_kit::icon_button(ui, theme, Icon::Close, false, 26.0, 5.0)
+                            .on_hover_text(self.tr("btn_close"))
+                            .clicked()
+                        {
+                            self.show_settings = false;
+                        }
+                    });
+                });
+
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(132.0);
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        let tabs = [
+                            (SettingsTab::General, "settings_tab_general"),
+                            (SettingsTab::Playback, "settings_tab_playback"),
+                            (SettingsTab::Library, "settings_tab_library"),
+                            (SettingsTab::Lyrics, "settings_tab_lyrics"),
+                            (SettingsTab::Data, "settings_tab_data"),
+                            (SettingsTab::About, "settings_tab_about"),
+                        ];
+                        for (tab, key) in tabs {
+                            let variant = if self.settings_tab == tab {
+                                ButtonVariant::Primary
+                            } else {
+                                ButtonVariant::Ghost
+                            };
+                            if ui_kit::button_sized(
+                                ui,
+                                theme,
+                                self.tr(key),
+                                None,
+                                variant,
+                                32.0,
+                                Some(132.0),
+                            )
+                            .clicked()
+                            {
+                                self.settings_tab = tab;
+                                self.confirm_reset_settings = false;
+                            }
+                        }
+                    });
+                    ui.separator();
+                    ScrollArea::vertical()
+                        .id_salt("settings_tab_scroll")
+                        .auto_shrink([false, false])
+                        .max_height(400.0)
+                        .show(ui, |ui| {
+                            ui.set_min_width(460.0);
+                            ui.spacing_mut().item_spacing.y = 10.0;
+                            match self.settings_tab {
+                                SettingsTab::General => {
+                                    settings_section_label(ui, theme, self.tr("settings_language"));
+                                    let cur_lang = self.lang();
+                                    egui::ComboBox::from_id_salt("settings_language")
+                                        .selected_text(cur_lang.label())
+                                        .show_ui(ui, |ui| {
+                                            for lang in Lang::all() {
+                                                if ui
+                                                    .selectable_label(lang == cur_lang, lang.label())
+                                                    .clicked()
+                                                {
+                                                    self.config.language = lang.code().to_string();
+                                                    self.config.save();
+                                                    self.audio.set_lang(lang);
+                                                }
+                                            }
+                                        });
+
+                                    settings_section_label(ui, theme, self.tr("settings_theme"));
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        let current =
+                                            self.config.theme_mode.unwrap_or(if self.config.dark_mode {
+                                                ThemeMode::Dark
+                                            } else {
+                                                ThemeMode::Light
+                                            });
+                                        for (mode, key) in [
+                                            (ThemeMode::Dark, "theme_dark"),
+                                            (ThemeMode::Light, "theme_light"),
+                                            (ThemeMode::System, "theme_system"),
+                                        ] {
+                                            let variant = if current == mode {
+                                                ButtonVariant::Primary
+                                            } else {
+                                                ButtonVariant::Secondary
+                                            };
+                                            if ui_kit::button(
+                                                ui,
+                                                theme,
+                                                self.tr(key),
+                                                None,
+                                                variant,
+                                                28.0,
+                                            )
+                                            .clicked()
+                                                && current != mode
+                                            {
+                                                self.set_theme_mode(ctx, mode);
+                                            }
+                                        }
+                                    });
+
+                                    settings_section_label(ui, theme, self.tr("settings_section_behavior"));
+                                    let label = self.tr("settings_always_on_top");
+                                    if settings_toggle_row(
+                                        ui,
+                                        theme,
+                                        label,
+                                        &mut self.config.always_on_top,
+                                    ) {
+                                        self.always_on_top = self.config.always_on_top;
+                                        let lvl = if self.always_on_top {
+                                            WindowLevel::AlwaysOnTop
+                                        } else {
+                                            WindowLevel::Normal
+                                        };
+                                        ctx.send_viewport_cmd(ViewportCommand::WindowLevel(lvl));
+                                        self.config.save();
+                                    }
+                                    let label = self.tr("settings_show_sidebar");
+                                    if settings_toggle_row(
+                                        ui,
+                                        theme,
+                                        label,
+                                        &mut self.config.show_sidebar_panel,
+                                    ) {
+                                        self.config.save();
+                                    }
+                                    let label = self.tr("settings_show_right_panel");
+                                    if settings_toggle_row(
+                                        ui,
+                                        theme,
+                                        label,
+                                        &mut self.config.show_subtitle_panel,
+                                    ) {
+                                        self.config.save();
+                                    }
+
+                                    let mut scale = self.config.ui_scale as f64;
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(self.tr("settings_ui_scale"))
+                                                .size(12.5)
+                                                .color(theme.text_primary),
+                                        );
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{}%",
+                                                    (self.config.ui_scale * 100.0).round() as i32
+                                                ))
+                                                .size(12.0)
+                                                .color(theme.text_secondary),
+                                            );
+                                            let (_, changed) = ui_kit::modern_slider(
+                                                ui, theme, &mut scale, 0.8, 1.4, 180.0,
+                                            );
+                                            if changed {
+                                                self.config.ui_scale =
+                                                    ((scale as f32) * 20.0).round() / 20.0;
+                                                ctx.set_zoom_factor(self.config.ui_scale);
+                                                self.config.save();
+                                            }
+                                        });
+                                    });
+                                }
+                                SettingsTab::Playback => {
+                                    settings_section_label(ui, theme, self.tr("settings_seek_step"));
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        for step in [5.0_f64, 10.0, 30.0] {
+                                            let selected = (self.config.seek_step_secs - step).abs() < 0.5;
+                                            let variant = if selected {
+                                                ButtonVariant::Primary
+                                            } else {
+                                                ButtonVariant::Secondary
+                                            };
+                                            let text = format!("{:.0}s", step);
+                                            if ui_kit::button(ui, theme, &text, None, variant, 28.0)
+                                                .clicked()
+                                                && !selected
+                                            {
+                                                self.config.seek_step_secs = step;
+                                                self.config.save();
+                                            }
+                                        }
+                                    });
+                                    let label = self.tr("settings_resume_last_track");
+                                    if settings_toggle_row(
+                                        ui,
+                                        theme,
+                                        label,
+                                        &mut self.config.resume_last_track,
+                                    ) {
+                                        self.config.save();
+                                    }
+                                }
+                                SettingsTab::Library => {
+                                    let label = self.tr("settings_scan_on_startup");
+                                    if settings_toggle_row(
+                                        ui,
+                                        theme,
+                                        label,
+                                        &mut self.config.scan_on_startup,
+                                    ) {
+                                        self.config.save();
+                                    }
+                                    let label = self.tr("settings_likes_autosync");
+                                    if settings_toggle_row(
+                                        ui,
+                                        theme,
+                                        label,
+                                        &mut self.config.likes_autosync,
+                                    ) {
+                                        self.config.save();
+                                    }
+
+                                    settings_section_label(ui, theme, self.tr("nav_folders"));
+                                    let dirs = self.config.directories.clone();
+                                    let mut remove_idx = None;
+                                    egui::Frame::NONE
+                                        .fill(theme.bg_elevated)
+                                        .corner_radius(CornerRadius::same(10))
+                                        .inner_margin(egui::Margin::same(8))
+                                        .show(ui, |ui| {
+                                            ui.set_min_width(ui.available_width());
+                                            if dirs.is_empty() {
+                                                ui.label(
+                                                    egui::RichText::new(self.tr("empty_folders"))
+                                                        .size(12.0)
+                                                        .color(theme.text_muted),
+                                                );
+                                            } else {
+                                                ScrollArea::vertical()
+                                                    .id_salt("settings_folders_scroll")
+                                                    .max_height(130.0)
+                                                    .show(ui, |ui| {
+                                                        for (idx, dir) in dirs.iter().enumerate() {
+                                                            ui.horizontal(|ui| {
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        egui::RichText::new(
+                                                                            dir.display().to_string(),
+                                                                        )
+                                                                        .size(12.0)
+                                                                        .color(theme.text_primary),
+                                                                    )
+                                                                    .truncate(),
+                                                                );
+                                                                ui.with_layout(
+                                                                    Layout::right_to_left(Align::Center),
+                                                                    |ui| {
+                                                                        if ui_kit::button(
+                                                                            ui,
+                                                                            theme,
+                                                                            self.tr("btn_delete"),
+                                                                            None,
+                                                                            ButtonVariant::Destructive,
+                                                                            24.0,
+                                                                        )
+                                                                        .clicked()
+                                                                        {
+                                                                            remove_idx = Some(idx);
+                                                                        }
+                                                                    },
+                                                                );
+                                                            });
+                                                        }
+                                                    });
+                                            }
+                                        });
+                                    if let Some(idx) = remove_idx {
+                                        if idx < self.config.directories.len() {
+                                            self.config.directories.remove(idx);
+                                            self.config.save();
+                                            self.start_rescan();
+                                        }
+                                    }
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                                        if ui_kit::button(
+                                            ui,
+                                            theme,
+                                            self.tr("btn_add_folder2"),
+                                            Some(Icon::Plus),
+                                            ButtonVariant::Secondary,
+                                            30.0,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.add_directory();
+                                        }
+                                        if ui_kit::button(
+                                            ui,
+                                            theme,
+                                            self.tr("btn_rescan2"),
+                                            Some(Icon::Refresh),
+                                            ButtonVariant::Secondary,
+                                            30.0,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.start_rescan();
+                                        }
+                                        if ui_kit::button(
+                                            ui,
+                                            theme,
+                                            self.tr("settings_playlist_folder"),
+                                            Some(Icon::Folder),
+                                            ButtonVariant::Secondary,
+                                            30.0,
+                                        )
+                                        .clicked()
+                                        {
+                                            open_folder_in_os(&default_playlists_dir());
+                                        }
+                                        if ui_kit::button(
+                                            ui,
+                                            theme,
+                                            self.tr("settings_clear_cache"),
+                                            None,
+                                            ButtonVariant::Secondary,
+                                            30.0,
+                                        )
+                                        .clicked()
+                                        {
+                                            let _ = std::fs::remove_file(library_cache_path());
+                                            self.show_toast(self.tr("toast_cache_cleared"));
+                                        }
+                                    });
+                                }
+                                SettingsTab::Lyrics => {
+                                    let label = self.tr("lyrics_autosync");
+                                    if settings_toggle_row(
+                                        ui,
+                                        theme,
+                                        label,
+                                        &mut self.config.auto_fetch_synced_lyrics,
+                                    ) {
+                                        self.config.save();
+                                    }
+                                    let label = self.tr("lyrics_autoscroll");
+                                    if settings_toggle_row(
+                                        ui,
+                                        theme,
+                                        label,
+                                        &mut self.config.auto_scroll_subtitles,
+                                    ) {
+                                        self.config.save();
+                                    }
+                                    let label = self.tr("settings_show_right_panel");
+                                    if settings_toggle_row(
+                                        ui,
+                                        theme,
+                                        label,
+                                        &mut self.config.show_subtitle_panel,
+                                    ) {
+                                        self.config.save();
+                                    }
+
+                                    let mut font_size = self.config.subtitle_font_size as f64;
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(self.tr("lyrics_font_size"))
+                                                .size(12.5)
+                                                .color(theme.text_primary),
+                                        );
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{:.0}px",
+                                                    self.config.subtitle_font_size
+                                                ))
+                                                .size(12.0)
+                                                .color(theme.text_secondary),
+                                            );
+                                            let (_, changed) = ui_kit::modern_slider(
+                                                ui,
+                                                theme,
+                                                &mut font_size,
+                                                14.0,
+                                                30.0,
+                                                180.0,
+                                            );
+                                            if changed {
+                                                self.config.subtitle_font_size =
+                                                    (font_size as f32).round().clamp(14.0, 30.0);
+                                                self.config.save();
+                                            }
+                                        });
+                                    });
+
+                                    let mut offset = self.config.lyrics_sync_offset_ms as f64;
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(self.tr("settings_lyrics_offset"))
+                                                .size(12.5)
+                                                .color(theme.text_primary),
+                                        );
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{:+} ms",
+                                                    self.config.lyrics_sync_offset_ms
+                                                ))
+                                                .size(12.0)
+                                                .color(theme.text_secondary),
+                                            );
+                                            let (_, changed) = ui_kit::modern_slider(
+                                                ui, theme, &mut offset, -500.0, 500.0, 180.0,
+                                            );
+                                            if changed {
+                                                let val = ((offset / 50.0).round() * 50.0) as i64;
+                                                if val != self.config.lyrics_sync_offset_ms {
+                                                    self.config.lyrics_sync_offset_ms = val;
+                                                    self.subtitle_offset_ms = val;
+                                                    self.config.save();
+                                                }
+                                            }
+                                        });
+                                    });
+                                }
+                                SettingsTab::Data => {
+                                    let label = self.tr("settings_recommendations");
+                                    if settings_toggle_row(
+                                        ui,
+                                        theme,
+                                        label,
+                                        &mut self.config.recommendations_enabled,
+                                    ) {
+                                        self.home_dirty = true;
+                                        self.config.save();
+                                    }
+                                    let label = self.tr("settings_record_history");
+                                    if settings_toggle_row(
+                                        ui,
+                                        theme,
+                                        label,
+                                        &mut self.config.record_history,
+                                    ) {
+                                        if !self.config.record_history {
+                                            self.listen_session = ListenSession::default();
+                                        }
+                                        self.config.save();
+                                    }
+
+                                    settings_section_label(ui, theme, self.tr("settings_section_manage"));
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                                        if ui_kit::button(
+                                            ui,
+                                            theme,
+                                            self.tr("settings_clear_history"),
+                                            None,
+                                            ButtonVariant::Secondary,
+                                            30.0,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.history = ListeningHistory::default();
+                                            self.history.dirty = true;
+                                            self.history.save_if_dirty();
+                                            self.listen_session = ListenSession::default();
+                                            self.home_dirty = true;
+                                            self.show_toast(self.tr("toast_history_cleared"));
+                                        }
+                                        if ui_kit::button(
+                                            ui,
+                                            theme,
+                                            self.tr("settings_clear_analysis"),
+                                            None,
+                                            ButtonVariant::Secondary,
+                                            30.0,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.analysis = AnalysisStore::default();
+                                            self.analysis.dirty = true;
+                                            self.analysis.save_if_dirty();
+                                            self.analysis_scheduled.clear();
+                                            self.home_analysis_dirty = true;
+                                            self.home_dirty = true;
+                                            self.schedule_analysis();
+                                            self.show_toast(self.tr("toast_analysis_cleared"));
+                                        }
+                                    });
+                                }
+                                SettingsTab::About => {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "Rust Music v{}",
+                                            env!("CARGO_PKG_VERSION")
+                                        ))
+                                        .size(16.0)
+                                        .strong()
+                                        .color(theme.text_primary),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(self.tr("settings_about_desc"))
+                                            .size(12.0)
+                                            .color(theme.text_secondary),
+                                    );
+                                    settings_section_label(
+                                        ui,
+                                        theme,
+                                        self.tr("settings_config_path"),
+                                    );
+                                    let cfg_path = AppConfig::config_path();
+                                    ui.label(
+                                        egui::RichText::new(cfg_path.display().to_string())
+                                            .size(11.5)
+                                            .color(theme.text_muted),
+                                    );
+                                    if ui_kit::button(
+                                        ui,
+                                        theme,
+                                        self.tr("settings_open_config_folder"),
+                                        Some(Icon::Folder),
+                                        ButtonVariant::Secondary,
+                                        30.0,
+                                    )
+                                    .clicked()
+                                    {
+                                        if let Some(parent) = cfg_path.parent() {
+                                            open_folder_in_os(parent);
+                                        }
+                                    }
+
+                                    settings_section_label(ui, theme, self.tr("settings_reset"));
+                                    if !self.confirm_reset_settings {
+                                        if ui_kit::button(
+                                            ui,
+                                            theme,
+                                            self.tr("settings_reset"),
+                                            None,
+                                            ButtonVariant::Destructive,
+                                            30.0,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.confirm_reset_settings = true;
+                                        }
+                                    } else {
+                                        ui.label(
+                                            egui::RichText::new(self.tr("settings_reset_confirm"))
+                                                .size(12.0)
+                                                .color(theme.destructive),
+                                        );
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 8.0;
+                                            if ui_kit::button(
+                                                ui,
+                                                theme,
+                                                self.tr("settings_reset"),
+                                                None,
+                                                ButtonVariant::Destructive,
+                                                30.0,
+                                            )
+                                            .clicked()
+                                            {
+                                                let old = std::mem::replace(
+                                                    &mut self.config,
+                                                    AppConfig::default(),
+                                                );
+                                                self.config.directories = old.directories;
+                                                self.config.liked_paths = old.liked_paths;
+                                                self.config.last_track_path = old.last_track_path;
+                                                self.config.save();
+                                                self.apply_theme(ctx, true);
+                                                ctx.set_zoom_factor(self.config.ui_scale);
+                                                self.always_on_top = false;
+                                                ctx.send_viewport_cmd(ViewportCommand::WindowLevel(
+                                                    WindowLevel::Normal,
+                                                ));
+                                                self.subtitle_offset_ms = 0;
+                                                self.audio.set_lang(Lang::from_code(
+                                                    &self.config.language,
+                                                ));
+                                                self.home_dirty = true;
+                                                self.confirm_reset_settings = false;
+                                                self.settings_tab = SettingsTab::General;
+                                                self.show_toast(self.tr("toast_settings_reset"));
+                                            }
+                                            if ui_kit::button(
+                                                ui,
+                                                theme,
+                                                self.tr("btn_cancel"),
+                                                None,
+                                                ButtonVariant::Secondary,
+                                                30.0,
+                                            )
+                                            .clicked()
+                                            {
+                                                self.confirm_reset_settings = false;
+                                            }
+                                        });
+                                    }
+                                }
+                            }
+                        });
+                });
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui_kit::button(ui, theme, self.tr("btn_close"), None, ButtonVariant::Primary, 30.0)
+                        .clicked()
+                    {
+                        self.show_settings = false;
+                    }
+                });
+            });
+    }
+
     fn draw_new_playlist_modal(&mut self, ctx: &egui::Context) {
         if !self.show_new_playlist_modal {
             return;
@@ -5969,6 +6674,13 @@ impl MusicPlayerApp {
 
 impl eframe::App for MusicPlayerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.config.theme_mode == Some(ThemeMode::System) {
+            if let Some(dark) = ctx.system_theme().map(|t| t == egui::Theme::Dark) {
+                if dark != self.config.dark_mode {
+                    self.apply_theme(ctx, dark);
+                }
+            }
+        }
         self.poll_startup_library_load();
         self.audio.poll_init();
         self.poll_scan();
@@ -5981,6 +6693,9 @@ impl eframe::App for MusicPlayerApp {
         self.handle_window_resize_edges(ctx);
 
         self.startup_frames += 1;
+        if self.startup_frames == 1 && self.always_on_top {
+            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
+        }
         if self.startup_frames <= 8 {
             let t = crate::PROC_START.get().map(|s| s.elapsed()).unwrap_or_default();
             crate::slog(&format!("frame {} at {t:?}", self.startup_frames));
@@ -6165,6 +6880,7 @@ impl eframe::App for MusicPlayerApp {
         self.draw_toast(ctx);
         self.draw_search_help_sheet(ctx);
         self.draw_new_playlist_modal(ctx);
+        self.draw_settings_modal(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -6173,6 +6889,48 @@ impl eframe::App for MusicPlayerApp {
         self.history.save_if_dirty();
         self.analysis.save_if_dirty();
         self.config.save();
+    }
+}
+
+fn settings_section_label(ui: &mut Ui, theme: Theme, text: &str) {
+    ui.label(
+        egui::RichText::new(text)
+            .size(13.0)
+            .strong()
+            .color(theme.text_primary),
+    );
+}
+
+fn settings_toggle_row(ui: &mut Ui, theme: Theme, label: &str, value: &mut bool) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new(label)
+                .size(12.5)
+                .color(theme.text_primary),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui_kit::toggle_switch(ui, theme, value).clicked() {
+                changed = true;
+            }
+        });
+    });
+    changed
+}
+
+fn open_folder_in_os(path: &Path) {
+    let _ = std::fs::create_dir_all(path);
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer").arg(path).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(path).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
     }
 }
 
