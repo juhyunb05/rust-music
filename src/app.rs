@@ -1985,7 +1985,6 @@ impl MusicPlayerApp {
             .show(&mut nav_ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 3.0);
 
-                ui.add_space(2.0);
                 if ui_kit::sidebar_nav_item(
                     ui,
                     theme,
@@ -1999,18 +1998,6 @@ impl MusicPlayerApp {
                     self.active_view = ActiveView::Home;
                     self.rebuild_filter();
                 }
-                ui.add_space(8.0);
-
-                ui.horizontal(|ui| {
-                    ui.add_space(10.0);
-                    ui.label(
-                        egui::RichText::new(self.tr("nav_library"))
-                            .size(11.0)
-                            .strong()
-                            .color(theme.text_muted),
-                    );
-                });
-                ui.add_space(2.0);
 
                 if ui_kit::sidebar_nav_item(
                     ui,
