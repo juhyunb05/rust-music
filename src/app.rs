@@ -220,7 +220,6 @@ pub struct MusicPlayerApp {
     right_panel_tab: RightPanelTab,
     now_playing_expanded: bool,
     always_on_top: bool,
-    mini_lyrics_mode: bool,
     show_search_help: bool,
     status_notice: String,
     focus_search_requested: bool,
@@ -351,7 +350,6 @@ impl MusicPlayerApp {
             right_panel_tab: RightPanelTab::Lyrics,
             now_playing_expanded: false,
             always_on_top: false,
-            mini_lyrics_mode: false,
             show_search_help: false,
             status_notice: if pending_startup_scan { loading_notice } else { init_notice },
             focus_search_requested: false,
@@ -1681,12 +1679,6 @@ impl MusicPlayerApp {
                 WindowLevel::Normal
             };
             ctx.send_viewport_cmd(ViewportCommand::WindowLevel(lvl));
-        }
-        if ui_kit::icon_button(&mut utils_ui, theme, Icon::MiniMode, self.mini_lyrics_mode, 30.0, 14.0)
-            .on_hover_text(self.tr("tip_minilyrics"))
-            .clicked()
-        {
-            self.mini_lyrics_mode = !self.mini_lyrics_mode;
         }
 
         // 4. Exact Horizontally Centered Search Box
@@ -5897,15 +5889,9 @@ impl eframe::App for MusicPlayerApp {
             // 1. Titlebar
             self.draw_titlebar(ctx, ui, titlebar_rect);
 
-            // 2. Main Body (Expanded Now Playing / Mini Lyrics / Normal 3-Pane Split)
+            // 2. Main Body (Expanded Now Playing / Normal 3-Pane Split)
             if self.now_playing_expanded {
                 self.draw_expanded_now_playing(ui, body_rect);
-            } else if self.mini_lyrics_mode {
-                let lyrics_card = Rect::from_min_max(
-                    Pos2::new(body_rect.left() + 10.0, body_rect.top() + 2.0),
-                    Pos2::new(body_rect.right() - 10.0, body_rect.bottom() - 4.0),
-                );
-                self.draw_lyrics_pane(ui, lyrics_card);
             } else {
                 let total_w = body_rect.width();
                 let gap = 10.0;

@@ -178,7 +178,6 @@ pub enum Icon {
     Volume,
     VolumeMuted,
     Pin,
-    MiniMode,
     Sun,
     Moon,
     Sliders,
@@ -445,15 +444,6 @@ pub fn paint_icon(painter: &egui::Painter, center: Pos2, size: f32, icon: Icon, 
                 [Pos2::new(center.x, center.y + r * 0.08), Pos2::new(center.x, center.y + r * 0.68)],
                 st,
             );
-        }
-        Icon::MiniMode => {
-            let outer = Rect::from_center_size(center, Vec2::new(r * 1.45, r * 1.10));
-            painter.rect_stroke(outer, CornerRadius::same(2), st, StrokeKind::Inside);
-            let pip = Rect::from_min_max(
-                Pos2::new(outer.center().x - r * 0.04, outer.center().y - r * 0.06),
-                Pos2::new(outer.right() - r * 0.22, outer.bottom() - r * 0.20),
-            );
-            painter.rect_filled(pip, CornerRadius::same(1), color);
         }
         Icon::Sun => {
             painter.circle_stroke(center, r * 0.36, st);
