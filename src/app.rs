@@ -23,7 +23,7 @@ use crate::subtitles::{
 use egui::{
     Align, Align2, Color32, ColorImage, CornerRadius, FontId, Id, Key, Layout, Pos2, Rect,
     ResizeDirection, ScrollArea, Sense, Stroke, TextEdit, TextureHandle, TextureOptions, Ui, Vec2,
-    ViewportCommand, WindowLevel,
+    ViewportCommand,
 };
 use rand::Rng;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -308,7 +308,6 @@ pub struct MusicPlayerApp {
     now_playing_expanded: bool,
     /// Sleep timer: when set, playback stops at this instant.
     sleep_timer_ends: Option<Instant>,
-    always_on_top: bool,
     show_search_help: bool,
     status_notice: String,
     focus_search_requested: bool,
@@ -387,7 +386,6 @@ impl MusicPlayerApp {
         let analysis = AnalysisStore::load();
         let history = ListeningHistory::load();
         let now = Instant::now();
-        let startup_always_on_top = config.always_on_top;
         let startup_resume_track = config.last_track_path.is_some();
         let startup_subtitle_offset_ms = config.lyrics_sync_offset_ms;
 
@@ -464,7 +462,6 @@ impl MusicPlayerApp {
             right_panel_tab: RightPanelTab::Lyrics,
             now_playing_expanded: false,
             sleep_timer_ends: None,
-            always_on_top: startup_always_on_top,
             show_search_help: false,
             status_notice: if pending_startup_scan { loading_notice } else { init_notice },
             focus_search_requested: false,
@@ -476,13 +473,6 @@ impl MusicPlayerApp {
         let s = msg.into();
         self.status_notice = s.clone();
         self.toast = Some((s, Instant::now()));
-    }
-
-    fn toggle_theme(&mut self, ctx: &egui::Context) {
-        let dark = !self.config.dark_mode;
-        self.config.theme_mode = Some(if dark { ThemeMode::Dark } else { ThemeMode::Light });
-        self.apply_theme(ctx, dark);
-        self.config.save();
     }
 
     fn apply_theme(&mut self, ctx: &egui::Context, dark: bool) {
@@ -1818,70 +1808,16 @@ impl MusicPlayerApp {
             self.config.save();
         }
 
-        // 3. Right Utility Icons Zone (~172px before Windows controls)
-        let utils_w = 166.0;
-        let utils_rect = Rect::from_min_max(
-            Pos2::new(caption_rect.left() - utils_w - 8.0, bar_rect.top()),
-            Pos2::new(caption_rect.left() - 8.0, bar_rect.bottom()),
-        );
-        let mut utils_ui = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(utils_rect)
-                .layout(Layout::right_to_left(Align::Center)),
-        );
-        utils_ui.spacing_mut().item_spacing.x = 8.0;
-        // Language selector (rightmost).
-        let cur_lang = self.lang();
-        utils_ui
-            .menu_button(cur_lang.label(), |ui| {
-                for l in Lang::all() {
-                    if ui.button(l.label()).clicked() {
-                        self.config.language = l.code().to_string();
-                        self.config.save();
-                        self.audio.set_lang(l);
-                        ui.close_menu();
-                    }
-                }
-            })
-            .response
-            .on_hover_text(self.tr("tip_lang"));
-        let theme_icon = if self.config.dark_mode {
-            Icon::Sun
-        } else {
-            Icon::Moon
-        };
-        if ui_kit::icon_button(&mut utils_ui, theme, theme_icon, false, 30.0, 14.0)
-            .on_hover_text(if self.config.dark_mode {
-                self.tr("tip_light")
-            } else {
-                self.tr("tip_dark")
-            })
-            .clicked()
-        {
-            self.toggle_theme(ctx);
-        }
-        if ui_kit::icon_button(&mut utils_ui, theme, Icon::Pin, self.always_on_top, 30.0, 14.0)
-            .on_hover_text(self.tr("tip_pin"))
-            .clicked()
-        {
-            self.always_on_top = !self.always_on_top;
-            self.config.always_on_top = self.always_on_top;
-            self.config.save();
-            let lvl = if self.always_on_top {
-                WindowLevel::AlwaysOnTop
-            } else {
-                WindowLevel::Normal
-            };
-            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(lvl));
-        }
+        // 3. Right edge of the search area: keep clear of the window caption.
+        let caption_left = caption_rect.left() - 8.0;
 
         // 4. Exact Horizontally Centered Search Box
         let search_id = Id::new("music_search_input");
         let is_focused = ctx.memory(|m| m.has_focus(search_id));
-        let max_avail = (utils_rect.left() - left_rect.right() - 24.0).max(160.0);
+        let max_avail = (caption_left - left_rect.right() - 24.0).max(160.0);
         let search_w = (bar_rect.width() * 0.34).clamp(210.0, 430.0).min(max_avail);
         let search_left = (bar_rect.center().x - search_w * 0.5)
-            .clamp(left_rect.right() + 12.0, (utils_rect.left() - search_w - 12.0).max(left_rect.right() + 12.0));
+            .clamp(left_rect.right() + 12.0, (caption_left - search_w - 12.0).max(left_rect.right() + 12.0));
         let search_rect = Rect::from_center_size(
             Pos2::new(search_left + search_w * 0.5, bar_rect.center().y),
             Vec2::new(search_w, 30.0),
@@ -6498,22 +6434,6 @@ impl MusicPlayerApp {
                                         });
 
                                         settings_section_label(ui, theme, self.tr("settings_section_behavior"));
-                                        let label = self.tr("settings_always_on_top");
-                                        if settings_toggle_row(
-                                            ui,
-                                            theme,
-                                            label,
-                                            &mut self.config.always_on_top,
-                                        ) {
-                                            self.always_on_top = self.config.always_on_top;
-                                            let lvl = if self.always_on_top {
-                                                WindowLevel::AlwaysOnTop
-                                            } else {
-                                                WindowLevel::Normal
-                                            };
-                                            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(lvl));
-                                            self.config.save();
-                                        }
                                         let label = self.tr("settings_show_sidebar");
                                         if settings_toggle_row(
                                             ui,
@@ -7068,12 +6988,6 @@ impl MusicPlayerApp {
                                                     self.config.save();
                                                     self.apply_theme(ctx, true);
                                                     ctx.set_zoom_factor(self.config.ui_scale);
-                                                    self.always_on_top = false;
-                                                    ctx.send_viewport_cmd(
-                                                        ViewportCommand::WindowLevel(
-                                                            WindowLevel::Normal,
-                                                        ),
-                                                    );
                                                     self.subtitle_offset_ms = 0;
                                                     self.audio.set_lang(Lang::from_code(
                                                         &self.config.language,
@@ -7391,9 +7305,6 @@ impl eframe::App for MusicPlayerApp {
         self.handle_window_resize_edges(ctx);
 
         self.startup_frames += 1;
-        if self.startup_frames == 1 && self.always_on_top {
-            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
-        }
         if self.startup_frames <= 8 {
             let t = crate::PROC_START.get().map(|s| s.elapsed()).unwrap_or_default();
             crate::slog(&format!("frame {} at {t:?}", self.startup_frames));

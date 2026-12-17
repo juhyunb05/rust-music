@@ -47,8 +47,6 @@ pub struct AppConfig {
     pub liked_paths: Vec<PathBuf>,
     #[serde(default = "default_lang")]
     pub language: String,
-    #[serde(default)]
-    pub always_on_top: bool,
     #[serde(default = "default_ui_scale")]
     pub ui_scale: f32,
     #[serde(default = "default_seek_step")]
@@ -121,7 +119,6 @@ impl Default for AppConfig {
             auto_fetch_synced_lyrics: true,
             liked_paths: Vec::new(),
             language: default_lang(),
-            always_on_top: false,
             ui_scale: default_ui_scale(),
             seek_step_secs: default_seek_step(),
             resume_last_track: false,
