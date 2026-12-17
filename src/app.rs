@@ -31,6 +31,76 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
+// Media-key support (Windows): the window procedure stashes the pressed media
+// key here; update() drains it and repaints on demand.
+#[cfg(target_os = "windows")]
+static MEDIA_CMD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+#[cfg(target_os = "windows")]
+static APP_CTX: std::sync::OnceLock<egui::Context> = std::sync::OnceLock::new();
+#[cfg(target_os = "windows")]
+static OLD_WNDPROC: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+#[cfg(target_os = "windows")]
+fn install_media_key_hook(hwnd: isize, ctx: egui::Context) {
+    use std::ffi::c_void;
+    use std::sync::atomic::Ordering;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetWindowLongPtrW(hwnd: *mut c_void, index: i32, value: *mut c_void) -> isize;
+        fn CallWindowProcW(
+            old: *mut c_void,
+            hwnd: *mut c_void,
+            msg: u32,
+            wp: usize,
+            lp: isize,
+        ) -> isize;
+    }
+    const GWLP_WNDPROC: i32 = -4;
+    const WM_KEYDOWN: u32 = 0x0100;
+    // VK_MEDIA_NEXT_TRACK / PREVIOUS / STOP / PLAY_PAUSE
+    const VK_MEDIA_NEXT: usize = 0xB0;
+    const VK_MEDIA_PREV: usize = 0xB1;
+    const VK_MEDIA_STOP: usize = 0xB2;
+    const VK_MEDIA_PLAY_PAUSE: usize = 0xB3;
+
+    unsafe extern "system" fn wnd_proc(hwnd: *mut c_void, msg: u32, wp: usize, lp: isize) -> isize {
+        if msg == WM_KEYDOWN {
+            let cmd = match wp {
+                VK_MEDIA_PLAY_PAUSE => Some(1u8),
+                VK_MEDIA_NEXT => Some(2),
+                VK_MEDIA_PREV => Some(3),
+                VK_MEDIA_STOP => Some(4),
+                _ => None,
+            };
+            if let Some(c) = cmd {
+                MEDIA_CMD.store(c, Ordering::Relaxed);
+                if let Some(ctx) = APP_CTX.get() {
+                    ctx.request_repaint();
+                }
+                return 0;
+            }
+        }
+        CallWindowProcW(
+            OLD_WNDPROC.load(Ordering::Relaxed) as *mut c_void,
+            hwnd,
+            msg,
+            wp,
+            lp,
+        )
+    }
+
+    let _ = APP_CTX.set(ctx);
+    unsafe {
+        let old = SetWindowLongPtrW(
+            hwnd as *mut c_void,
+            GWLP_WNDPROC,
+            wnd_proc as *mut c_void,
+        );
+        OLD_WNDPROC.store(old as isize, Ordering::Relaxed);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ActiveView {
     Home,
@@ -48,6 +118,7 @@ enum ActiveView {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RightPanelTab {
     Lyrics,
+    Queue,
     Metadata,
 }
 
@@ -235,6 +306,8 @@ pub struct MusicPlayerApp {
     active_view: ActiveView,
     right_panel_tab: RightPanelTab,
     now_playing_expanded: bool,
+    /// Sleep timer: when set, playback stops at this instant.
+    sleep_timer_ends: Option<Instant>,
     always_on_top: bool,
     show_search_help: bool,
     status_notice: String,
@@ -267,6 +340,10 @@ impl MusicPlayerApp {
 
         let mut audio = AudioEngine::new(config.volume, Lang::from_code(&config.language));
         audio.set_dsp(config.eq_enabled, config.eq_gains, config.normalize_volume);
+        #[cfg(target_os = "windows")]
+        if let Some(h) = hwnd {
+            install_media_key_hook(h, cc.egui_ctx.clone());
+        }
         let init_notice = audio
             .init_error()
             .map(|e| e.to_string())
@@ -386,6 +463,7 @@ impl MusicPlayerApp {
             active_view: ActiveView::Home,
             right_panel_tab: RightPanelTab::Lyrics,
             now_playing_expanded: false,
+            sleep_timer_ends: None,
             always_on_top: startup_always_on_top,
             show_search_help: false,
             status_notice: if pending_startup_scan { loading_notice } else { init_notice },
@@ -1197,6 +1275,7 @@ impl MusicPlayerApp {
             return;
         };
 
+        self.audio.set_replaygain_db(track.replaygain_gain_db);
         match self.audio.play_file(&track.path) {
             Ok(()) => {
                 self.playing_track_idx = Some(idx);
@@ -1269,6 +1348,23 @@ impl MusicPlayerApp {
             None => self.play_track_index(self.filtered_indices[0]),
         }
     }
+
+    #[cfg(target_os = "windows")]
+    fn poll_media_keys(&mut self) {
+        use std::sync::atomic::Ordering;
+        match MEDIA_CMD.swap(0, Ordering::Relaxed) {
+            1 => self.toggle_play_pause_or_start(),
+            2 => self.play_next(false),
+            3 => self.play_prev(),
+            4 => {
+                self.audio.stop();
+            }
+            _ => {}
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn poll_media_keys(&mut self) {}
 
     fn play_prev(&mut self) {
         if self.filtered_indices.is_empty() {
@@ -4524,6 +4620,14 @@ impl MusicPlayerApp {
             if Self::panel_tab(
                 ui,
                 theme,
+                self.tr("nav_queue"),
+                self.right_panel_tab == RightPanelTab::Queue,
+            ) {
+                self.right_panel_tab = RightPanelTab::Queue;
+            }
+            if Self::panel_tab(
+                ui,
+                theme,
                 self.tr("nav_metadata"),
                 self.right_panel_tab == RightPanelTab::Metadata,
             ) {
@@ -4534,8 +4638,107 @@ impl MusicPlayerApp {
 
         match self.right_panel_tab {
             RightPanelTab::Lyrics => self.draw_lyrics_body(&mut panel_ui, false, theme.bg_lyrics),
+            RightPanelTab::Queue => self.draw_queue_view(&mut panel_ui),
             RightPanelTab::Metadata => self.draw_metadata_view(&mut panel_ui),
         }
+    }
+
+    /// Upcoming-tracks list: current track on top, then the rest of the
+    /// filtered list in order. Click a row to play it.
+    fn draw_queue_view(&mut self, ui: &mut Ui) {
+        let theme = self.theme;
+        let current = self.playing_track_idx;
+
+        let upcoming: Vec<usize> = match current {
+            Some(cur) => {
+                let pos = self.filtered_indices.iter().position(|&i| i == cur);
+                match pos {
+                    Some(p) => self.filtered_indices[p + 1..].to_vec(),
+                    None => self.filtered_indices.clone(),
+                }
+            }
+            None => self.filtered_indices.clone(),
+        };
+
+        if let Some(cur) = current.and_then(|i| self.tracks.get(i)) {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(self.tr("queue_now_playing"))
+                        .size(11.5)
+                        .color(theme.text_muted),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&cur.title)
+                            .size(13.0)
+                            .strong()
+                            .color(theme.accent_text),
+                    )
+                    .truncate(),
+                );
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(if cur.artist.is_empty() {
+                            self.tr("unknown_artist")
+                        } else {
+                            &cur.artist
+                        })
+                        .size(11.5)
+                        .color(theme.text_secondary),
+                    )
+                    .truncate(),
+                );
+            });
+            ui.add_space(6.0);
+        }
+
+        if upcoming.is_empty() {
+            ui.label(
+                egui::RichText::new(self.tr("queue_empty"))
+                    .size(12.0)
+                    .color(theme.text_muted),
+            );
+            return;
+        }
+
+        ScrollArea::vertical()
+            .id_salt("queue_scroll")
+            .show(ui, |ui| {
+                for (n, idx) in upcoming.iter().enumerate() {
+                    let Some(tr) = self.tracks.get(*idx) else { continue };
+                    let resp = ui
+                        .horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!("{}", n + 1))
+                                    .size(11.0)
+                                    .color(theme.text_muted),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&tr.title)
+                                        .size(12.5)
+                                        .color(theme.text_primary),
+                                )
+                                .truncate(),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    egui::RichText::new(format_duration(tr.duration_secs))
+                                        .size(11.0)
+                                        .color(theme.text_muted),
+                                );
+                            });
+                        })
+                        .response
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if resp.clicked() {
+                        self.play_track_index(*idx);
+                    }
+                }
+            });
     }
 
     fn panel_tab(ui: &mut Ui, theme: Theme, label: &str, selected: bool) -> bool {
@@ -5858,6 +6061,67 @@ impl MusicPlayerApp {
         right_ui.set_clip_rect(right_rect);
         right_ui.spacing_mut().item_spacing.x = 8.0;
         {
+            // Sleep timer (leftmost of the right cluster)
+            let sleep_active = self.sleep_timer_ends.is_some();
+            let sleep_tip = if let Some(end) = self.sleep_timer_ends {
+                let left = ((end - Instant::now()).as_secs_f64() / 60.0).ceil() as u32;
+                format!(
+                    "{} — {}",
+                    self.tr("sleep_timer"),
+                    self.tr("sleep_minutes").replace("{m}", &left.to_string())
+                )
+            } else {
+                self.tr("sleep_timer").to_string()
+            };
+            let sleep_resp = ui_kit::icon_button(
+                &mut right_ui,
+                theme,
+                Icon::Moon,
+                sleep_active,
+                28.0,
+                14.0,
+            )
+            .on_hover_text(sleep_tip);
+            let sleep_popup_id = sleep_resp.id.with("sleep_timer_popup");
+            if sleep_resp.clicked() {
+                right_ui.memory_mut(|mem| mem.toggle_popup(sleep_popup_id));
+            }
+            let mut sleep_set: Option<u32> = None;
+            egui::popup::popup_above_or_below_widget(
+                &mut right_ui,
+                sleep_popup_id,
+                &sleep_resp,
+                egui::AboveOrBelow::Above,
+                egui::popup::PopupCloseBehavior::CloseOnClickOutside,
+                |pui| {
+                    pui.set_min_width(150.0);
+                    pui.label(
+                        egui::RichText::new(self.tr("sleep_timer"))
+                            .size(11.5)
+                            .color(theme.text_muted),
+                    );
+                    for mins in [0u32, 15, 30, 45, 60, 90] {
+                        let text = if mins == 0 {
+                            self.tr("sleep_off").to_string()
+                        } else {
+                            self.tr("sleep_minutes").replace("{m}", &mins.to_string())
+                        };
+                        if ui_kit::button(pui, theme, &text, None, ButtonVariant::Ghost, 26.0)
+                            .clicked()
+                        {
+                            sleep_set = Some(mins);
+                        }
+                    }
+                },
+            );
+            if let Some(mins) = sleep_set {
+                self.sleep_timer_ends = if mins == 0 {
+                    None
+                } else {
+                    Some(Instant::now() + Duration::from_secs(mins as u64 * 60))
+                };
+            }
+
             let expand_icon = if self.now_playing_expanded {
                 Icon::ChevronDown
             } else {
@@ -6191,6 +6455,25 @@ impl MusicPlayerApp {
                                             let mut eq_changed = false;
                                             settings_card(ui, theme, |ui| {
                                                 ui.set_min_width(ui.available_width());
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                                    for (name, gains) in crate::audio::EQ_PRESETS {
+                                                        if ui_kit::button(
+                                                            ui,
+                                                            theme,
+                                                            name,
+                                                            None,
+                                                            ButtonVariant::Secondary,
+                                                            24.0,
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            self.config.eq_gains = gains;
+                                                            eq_changed = true;
+                                                        }
+                                                    }
+                                                });
+                                                ui.add_space(6.0);
                                                 ui.horizontal(|ui| {
                                                     ui.spacing_mut().item_spacing.x = 8.0;
                                                     for (i, freq) in
@@ -6931,6 +7214,7 @@ impl eframe::App for MusicPlayerApp {
         self.poll_art_thumbs(ctx);
         self.poll_lyrics_fetch();
         self.poll_analysis(ctx);
+        self.poll_media_keys();
         self.tick_listening();
         self.sync_album_art(ctx);
         self.handle_shortcuts(ctx);
@@ -6952,7 +7236,15 @@ impl eframe::App for MusicPlayerApp {
             self.play_next(true);
         }
 
+        if let Some(end) = self.sleep_timer_ends {
+            if Instant::now() >= end {
+                self.sleep_timer_ends = None;
+                self.audio.stop();
+            }
+        }
+
         if self.audio.state() == PlaybackState::Playing
+            || self.sleep_timer_ends.is_some()
             || self.is_scanning
             || self.is_fetching_lyrics
             || self.library_load_rx.is_some()

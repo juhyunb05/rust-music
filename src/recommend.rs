@@ -1412,6 +1412,7 @@ mod tests {
             comment: String::new(),
             embedded_lyrics: None,
             has_sidecar_subtitle: false,
+            replaygain_gain_db: None,
             duration_secs: 180.0,
             bitrate_kbps: None,
             sample_rate_hz: None,

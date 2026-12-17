@@ -518,6 +518,15 @@ impl Source for SymphoniaSource {
 /// ISO graphic-equalizer band center frequencies (Hz).
 pub const EQ_FREQS: [f32; 10] = [32.0, 64.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0];
 
+/// Preset EQ curves (10 bands, dB) offered in Settings.
+pub const EQ_PRESETS: [(&str, [f32; 10]); 5] = [
+    ("Flat", [0.0; 10]),
+    ("Bass Boost", [8.0, 6.0, 4.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+    ("Vocal", [-2.0, -1.0, 0.0, 2.0, 4.0, 4.0, 2.0, 0.0, 0.0, 0.0]),
+    ("Rock", [5.0, 3.0, 0.0, 0.0, -2.0, 0.0, 2.0, 4.0, 5.0, 5.0]),
+    ("Acoustic", [3.0, 2.0, 0.0, 1.0, 2.0, 2.0, 1.0, 0.0, 2.0, 3.0]),
+];
+
 #[derive(Clone, Copy)]
 struct Biquad {
     b0: f32,
@@ -727,6 +736,7 @@ pub struct AudioEngine {
     eq_enabled: bool,
     eq_gains: [f32; 10],
     normalize: bool,
+    replaygain_db: Option<f32>,
 }
 
 impl AudioEngine {
@@ -763,7 +773,14 @@ impl AudioEngine {
             eq_enabled: false,
             eq_gains: [0.0; 10],
             normalize: false,
+            replaygain_db: None,
         }
+    }
+
+    /// Set the current track's ReplayGain tag (dB). Takes effect on next play;
+    /// skips the whole-file peak scan when normalization is on.
+    pub fn set_replaygain_db(&mut self, db: Option<f32>) {
+        self.replaygain_db = db;
     }
 
     /// Apply EQ / normalization settings. Restarts the current track (if any)
@@ -867,7 +884,15 @@ impl AudioEngine {
         // Wrap with DSP: per-channel EQ chain + peak-normalization gain.
         let rate = source.sample_rate();
         let ch = source.channels().max(1) as usize;
-        let gain = if self.normalize { compute_peak_gain(path) } else { 1.0 };
+        // Prefer the ReplayGain tag (instant); fall back to a full-file peak scan.
+        let gain = if self.normalize {
+            match self.replaygain_db {
+                Some(db) => (10f32.powf(db / 20.0)).clamp(0.1, 10.0),
+                None => compute_peak_gain(path),
+            }
+        } else {
+            1.0
+        };
         let eq = if self.eq_enabled {
             Some(build_eq(self.eq_gains, rate, ch))
         } else {

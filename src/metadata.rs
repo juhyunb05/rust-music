@@ -38,6 +38,10 @@ pub struct Track {
     pub comment: String,
     pub embedded_lyrics: Option<String>,
     pub has_sidecar_subtitle: bool,
+    /// ReplayGain track gain in dB, when tagged. Used for instant normalization
+    /// instead of decoding the whole file to scan its peak.
+    #[serde(default)]
+    pub replaygain_gain_db: Option<f32>,
 
     // Audio technical properties
     pub duration_secs: f64,
@@ -145,6 +149,7 @@ impl Track {
         let mut composer = String::new();
         let mut comment = String::new();
         let mut embedded_lyrics: Option<String> = None;
+        let mut replaygain_gain_db: Option<f32> = None;
 
         let mut duration_secs = 0.0;
         let mut bitrate_kbps = None;
@@ -231,6 +236,16 @@ impl Track {
                                         embedded_lyrics = Some(val_str.clone());
                                     }
                                 }
+                                if replaygain_gain_db.is_none() {
+                                    // "-3.50 dB" / "-350" (R128 centibels) / "-6.3 dB"
+                                    if kl == "replaygain_track_gain" {
+                                        replaygain_gain_db = parse_replaygain_db(&val_str);
+                                    } else if kl == "r128_track_gain" {
+                                        if let Ok(cb) = val_str.trim().parse::<i32>() {
+                                            replaygain_gain_db = Some(cb as f32 / 100.0);
+                                        }
+                                    }
+                                }
                             }
                             _ => {}
                         }
@@ -283,6 +298,7 @@ impl Track {
             comment,
             embedded_lyrics,
             has_sidecar_subtitle,
+            replaygain_gain_db,
             duration_secs,
             bitrate_kbps,
             sample_rate_hz,
@@ -965,6 +981,12 @@ pub fn save_embedded_lyrics(path: &Path, lyrics_text: &str, lang: Lang) -> Resul
     Ok(Track::from_path(path))
 }
 
+/// Parse a ReplayGain value like "-3.50 dB", "+2.1 dB" or plain "-6.3" into dB.
+fn parse_replaygain_db(s: &str) -> Option<f32> {
+    let s = s.trim().trim_end_matches("dB").trim();
+    s.parse::<f32>().ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -987,6 +1009,7 @@ mod tests {
             comment: "Mastered 24bit".to_string(),
             embedded_lyrics: Some("나리는 꽃가루에 눈이 따끔해".to_string()),
             has_sidecar_subtitle: true,
+            replaygain_gain_db: None,
             duration_secs: 214.0,
             bitrate_kbps: Some(1024),
             sample_rate_hz: Some(44100),
@@ -1038,5 +1061,13 @@ mod tests {
         assert!(matches_text_query("아이유", &[t.artist.as_str()], &["artist", "아티스트", "가수"]));
         assert!(matches_text_query("title:라일락", &["라일락"], &["title"]));
         assert!(!matches_text_query("album:라일락", &["라일락"], &["title"]));
+    }
+
+    #[test]
+    fn test_parse_replaygain_db() {
+        assert_eq!(parse_replaygain_db("-3.50 dB"), Some(-3.5));
+        assert_eq!(parse_replaygain_db("+2.1 dB"), Some(2.1));
+        assert_eq!(parse_replaygain_db("-6.3"), Some(-6.3));
+        assert_eq!(parse_replaygain_db("loud"), None);
     }
 }
