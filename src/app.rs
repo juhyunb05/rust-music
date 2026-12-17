@@ -2501,6 +2501,7 @@ impl MusicPlayerApp {
                     ScrollArea::horizontal()
                         .id_salt("home_quick_scroll")
                         .auto_shrink([false, true])
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 12.0;
@@ -2535,6 +2536,7 @@ impl MusicPlayerApp {
                 ScrollArea::horizontal()
                     .id_salt("home_playlists_scroll")
                     .auto_shrink([false, true])
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 12.0;
@@ -2605,6 +2607,7 @@ impl MusicPlayerApp {
                     ScrollArea::horizontal()
                         .id_salt("home_recent_scroll")
                         .auto_shrink([false, true])
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 12.0;
@@ -2640,6 +2643,7 @@ impl MusicPlayerApp {
                     ScrollArea::horizontal()
                         .id_salt("home_moods_scroll")
                         .auto_shrink([false, true])
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 10.0;
