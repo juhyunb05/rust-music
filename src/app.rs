@@ -4447,7 +4447,7 @@ impl MusicPlayerApp {
 
     fn draw_lyrics_body(&mut self, ui: &mut Ui, standalone: bool) {
         let theme = self.theme;
-        // Real ExtraBold weight for lyrics text (embedded Pretendard).
+        // Real ExtraBold weight for the active lyric (embedded Pretendard).
         let lyric_bold = egui::FontFamily::Name("extra_bold".into());
 
         let pos_secs = self.current_position_secs();
@@ -4876,7 +4876,12 @@ impl MusicPlayerApp {
                                                 theme.text_muted
                                             }),
                                     );
-                                    let mut rt = egui::RichText::new(txt).font(FontId::new(13.5, lyric_bold.clone())).color(if is_cur {
+                                    let family = if is_cur {
+                                        lyric_bold.clone()
+                                    } else {
+                                        egui::FontFamily::Proportional
+                                    };
+                                    let mut rt = egui::RichText::new(txt).font(FontId::new(13.5, family)).color(if is_cur {
                                         theme.text_primary
                                     } else {
                                         theme.text_secondary
@@ -5024,10 +5029,15 @@ impl MusicPlayerApp {
                                 .show(ui, |ui| {
                                     ui.set_min_width(ui.available_width());
                                     let txt = if line.text.is_empty() { "· · ·" } else { &line.text };
+                                    let family = if is_active {
+                                        lyric_bold.clone()
+                                    } else {
+                                        egui::FontFamily::Proportional
+                                    };
                                     let mut rt = egui::RichText::new(txt)
                                         .font(FontId::new(
                                             if is_active { active_font_size } else { inactive_font_size },
-                                            lyric_bold.clone(),
+                                            family,
                                         ))
                                         .color(fg);
                                     if is_active {
