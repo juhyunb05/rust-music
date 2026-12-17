@@ -511,6 +511,199 @@ impl Source for SymphoniaSource {
     }
 }
 
+// ---------------------------------------------------------------------------
+// DSP: 10-band graphic equalizer (RBJ biquads) + peak volume normalization
+// ---------------------------------------------------------------------------
+
+/// ISO graphic-equalizer band center frequencies (Hz).
+pub const EQ_FREQS: [f32; 10] = [32.0, 64.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0];
+
+#[derive(Clone, Copy)]
+struct Biquad {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    x1: f32,
+    x2: f32,
+    y1: f32,
+    y2: f32,
+}
+
+impl Biquad {
+    #[inline]
+    fn process(&mut self, x: f32) -> f32 {
+        let y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2
+            - self.a1 * self.y1
+            - self.a2 * self.y2;
+        self.x2 = self.x1;
+        self.x1 = x;
+        self.y2 = self.y1;
+        self.y1 = y;
+        y
+    }
+}
+
+/// RBJ cookbook coefficients, normalized by a0. Returns identity when gain is 0.
+fn biquad_coeffs(kind: u8, f0: f32, gain_db: f32, rate: u32) -> (f32, f32, f32, f32, f32) {
+    if gain_db.abs() < 0.01 {
+        return (1.0, 0.0, 0.0, 0.0, 0.0);
+    }
+    let a = 10f32.powf(gain_db / 40.0);
+    let sw = (2.0 * std::f32::consts::PI * f0 / rate as f32).sin();
+    let cw = (2.0 * std::f32::consts::PI * f0 / rate as f32).cos();
+    let alpha = sw / 2.0 * std::f32::consts::SQRT_2; // Q = 1/sqrt(2)
+    let sqrt_a = a.sqrt();
+    let (b0, b1, b2, a0, a1, a2) = match kind {
+        0 => {
+            // lowshelf
+            (
+                a * ((a + 1.0) - (a - 1.0) * cw + 2.0 * sqrt_a * alpha),
+                2.0 * a * ((a - 1.0) - (a + 1.0) * cw),
+                a * ((a + 1.0) - (a - 1.0) * cw - 2.0 * sqrt_a * alpha),
+                (a + 1.0) + (a - 1.0) * cw + 2.0 * sqrt_a * alpha,
+                -2.0 * ((a - 1.0) + (a + 1.0) * cw),
+                (a + 1.0) + (a - 1.0) * cw - 2.0 * sqrt_a * alpha,
+            )
+        }
+        2 => {
+            // highshelf
+            (
+                a * ((a + 1.0) + (a - 1.0) * cw + 2.0 * sqrt_a * alpha),
+                -2.0 * a * ((a - 1.0) + (a + 1.0) * cw),
+                a * ((a + 1.0) + (a - 1.0) * cw - 2.0 * sqrt_a * alpha),
+                (a + 1.0) - (a - 1.0) * cw + 2.0 * sqrt_a * alpha,
+                2.0 * ((a - 1.0) - (a + 1.0) * cw),
+                (a + 1.0) - (a - 1.0) * cw - 2.0 * sqrt_a * alpha,
+            )
+        }
+        _ => {
+            // peaking, Q = 1
+            let alpha = sw / 2.0;
+            (
+                1.0 + alpha * a,
+                -2.0 * cw,
+                1.0 - alpha * a,
+                1.0 + alpha / a,
+                -2.0 * cw,
+                1.0 - alpha / a,
+            )
+        }
+    };
+    (b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0)
+}
+
+/// Per-channel biquad chain, one filter per EQ band.
+struct EqChain {
+    filters: Vec<[Biquad; 10]>,
+}
+
+fn build_eq(gains: [f32; 10], rate: u32, channels: usize) -> EqChain {
+    let channel = || {
+        [
+            Biquad::from_coeffs(biquad_coeffs(0, EQ_FREQS[0], gains[0], rate)),
+            Biquad::from_coeffs(biquad_coeffs(1, EQ_FREQS[1], gains[1], rate)),
+            Biquad::from_coeffs(biquad_coeffs(1, EQ_FREQS[2], gains[2], rate)),
+            Biquad::from_coeffs(biquad_coeffs(1, EQ_FREQS[3], gains[3], rate)),
+            Biquad::from_coeffs(biquad_coeffs(1, EQ_FREQS[4], gains[4], rate)),
+            Biquad::from_coeffs(biquad_coeffs(1, EQ_FREQS[5], gains[5], rate)),
+            Biquad::from_coeffs(biquad_coeffs(1, EQ_FREQS[6], gains[6], rate)),
+            Biquad::from_coeffs(biquad_coeffs(1, EQ_FREQS[7], gains[7], rate)),
+            Biquad::from_coeffs(biquad_coeffs(1, EQ_FREQS[8], gains[8], rate)),
+            Biquad::from_coeffs(biquad_coeffs(2, EQ_FREQS[9], gains[9], rate)),
+        ]
+    };
+    EqChain { filters: (0..channels).map(|_| channel()).collect() }
+}
+
+impl Biquad {
+    fn from_coeffs(c: (f32, f32, f32, f32, f32)) -> Self {
+        let (b0, b1, b2, a1, a2) = c;
+        Self { b0, b1, b2, a1, a2, x1: 0.0, x2: 0.0, y1: 0.0, y2: 0.0 }
+    }
+}
+
+/// Wraps an i16 sample source, applying the EQ chain and a normalization gain.
+struct DspSource<S> {
+    inner: S,
+    channels: usize,
+    sample_pos: usize,
+    eq: Option<EqChain>,
+    gain: f32,
+    active: bool,
+}
+
+impl<S: Iterator<Item = i16>> Iterator for DspSource<S> {
+    type Item = i16;
+
+    #[inline]
+    fn next(&mut self) -> Option<i16> {
+        let s = self.inner.next()?;
+        if !self.active {
+            return Some(s);
+        }
+        let ch = self.sample_pos % self.channels.max(1);
+        self.sample_pos = self.sample_pos.wrapping_add(1);
+        let mut y = s as f32 / 32768.0;
+        if let Some(eq) = &mut self.eq {
+            // Serial chain: the sample passes through all 10 bands of its channel.
+            for f in eq.filters[ch].iter_mut() {
+                y = f.process(y);
+            }
+        }
+        y *= self.gain;
+        Some((y.clamp(-1.0, 1.0) * 32767.0) as i16)
+    }
+}
+
+impl<S: Source<Item = i16> + Send> Source for DspSource<S> {
+    #[inline]
+    fn current_frame_len(&self) -> Option<usize> {
+        self.inner.current_frame_len()
+    }
+
+    #[inline]
+    fn channels(&self) -> u16 {
+        self.inner.channels()
+    }
+
+    #[inline]
+    fn sample_rate(&self) -> u32 {
+        self.inner.sample_rate()
+    }
+
+    #[inline]
+    fn total_duration(&self) -> Option<Duration> {
+        self.inner.total_duration()
+    }
+
+    fn try_seek(&mut self, pos: Duration) -> Result<(), RodioSeekError> {
+        self.inner.try_seek(pos)
+    }
+}
+
+/// Peak-normalization gain for a track: scales the loudest sample to ~full scale
+/// (capped at +20 dB). Decodes the whole file once; returns 1.0 on any failure.
+fn compute_peak_gain(path: &Path) -> f32 {
+    let Ok(file) = File::open(path) else { return 1.0 };
+    let Ok(mut src) = SymphoniaSource::open_file(path, file) else {
+        return 1.0;
+    };
+    let mut peak = 0.0f32;
+    while let Some(s) = src.next() {
+        let a = (s as f32).abs();
+        if a > peak {
+            peak = a;
+        }
+    }
+    if peak < 1.0 {
+        1.0
+    } else {
+        (32000.0 / peak).min(10.0)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlaybackState {
     Stopped,
@@ -531,6 +724,9 @@ pub struct AudioEngine {
     playing_since: Option<Instant>,
     init_error: Option<String>,
     init_rx: Option<Receiver<Result<OutputStreamHandle, String>>>,
+    eq_enabled: bool,
+    eq_gains: [f32; 10],
+    normalize: bool,
 }
 
 impl AudioEngine {
@@ -564,6 +760,28 @@ impl AudioEngine {
             playing_since: None,
             init_error: None,
             init_rx: Some(rx),
+            eq_enabled: false,
+            eq_gains: [0.0; 10],
+            normalize: false,
+        }
+    }
+
+    /// Apply EQ / normalization settings. Restarts the current track (if any)
+    /// at the same position so changes take effect immediately.
+    pub fn set_dsp(&mut self, eq_enabled: bool, eq_gains: [f32; 10], normalize: bool) {
+        self.eq_enabled = eq_enabled;
+        self.eq_gains = eq_gains;
+        self.normalize = normalize;
+        if self.state != PlaybackState::Stopped {
+            if let Some(path) = self.current_path.clone() {
+                let pos = self.position_secs();
+                let was_paused = self.state == PlaybackState::Paused;
+                let _ = self.play_file(&path);
+                let _ = self.seek(pos);
+                if was_paused {
+                    self.pause();
+                }
+            }
         }
     }
 
@@ -645,6 +863,25 @@ impl AudioEngine {
         let source = SymphoniaSource::open_file(path, file)
             .map_err(|e| tr(self.lang, "err_decode").replace("{msg}", &e))?;
         let decoded_dur = source.total_duration().map(|d| d.as_secs_f64());
+
+        // Wrap with DSP: per-channel EQ chain + peak-normalization gain.
+        let rate = source.sample_rate();
+        let ch = source.channels().max(1) as usize;
+        let gain = if self.normalize { compute_peak_gain(path) } else { 1.0 };
+        let eq = if self.eq_enabled {
+            Some(build_eq(self.eq_gains, rate, ch))
+        } else {
+            None
+        };
+        let active = eq.is_some() || gain != 1.0;
+        let source = DspSource {
+            inner: source,
+            channels: ch,
+            sample_pos: 0,
+            eq,
+            gain,
+            active,
+        };
 
         let sink = Sink::try_new(handle)
             .map_err(|e| tr(self.lang, "err_sink").replace("{msg}", &e.to_string()))?;
@@ -794,6 +1031,31 @@ mod tests {
             let s = ((i as f32 / num_samples as f32) * 30000.0) as i16;
             f.write_all(&s.to_le_bytes()).unwrap();
         }
+    }
+
+    #[test]
+    fn dsp_flat_eq_is_identity_and_gain_applies() {
+        let eq = build_eq([0.0; 10], 44100, 1);
+        let src = DspSource {
+            inner: std::iter::repeat(1000i16).take(100),
+            channels: 1,
+            sample_pos: 0,
+            eq: Some(eq),
+            gain: 2.0,
+            active: true,
+        };
+        let out: Vec<i16> = src.collect();
+        // 1000/32768 * 2 * 32767 ~= 2000
+        assert!(out.iter().all(|&s| (1998..=2001).contains(&s)), "got {:?}", &out[..3]);
+    }
+
+    #[test]
+    fn peak_gain_scales_loudest_sample_to_full_scale() {
+        let p = std::env::temp_dir().join("rustmusic_test_norm.wav");
+        write_test_wav(&p, 44100, 0.5); // ramp peaks at 30000
+        let g = compute_peak_gain(&p);
+        assert!((g - 32000.0 / 30000.0).abs() < 0.01, "gain={g}");
+        let _ = std::fs::remove_file(&p);
     }
 
     #[test]

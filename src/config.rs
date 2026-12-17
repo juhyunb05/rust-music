@@ -67,6 +67,12 @@ pub struct AppConfig {
     pub recommendations_enabled: bool,
     #[serde(default = "default_true")]
     pub record_history: bool,
+    #[serde(default)]
+    pub eq_enabled: bool,
+    #[serde(default = "default_eq_gains")]
+    pub eq_gains: [f32; 10],
+    #[serde(default)]
+    pub normalize_volume: bool,
 }
 
 fn default_true() -> bool {
@@ -83,6 +89,10 @@ fn default_seek_step() -> f64 {
 
 fn default_lang() -> String {
     "ko".to_owned()
+}
+
+fn default_eq_gains() -> [f32; 10] {
+    [0.0; 10]
 }
 
 pub fn default_sidebar_width() -> f32 {
@@ -121,6 +131,9 @@ impl Default for AppConfig {
             lyrics_sync_offset_ms: 0,
             recommendations_enabled: true,
             record_history: true,
+            eq_enabled: false,
+            eq_gains: default_eq_gains(),
+            normalize_volume: false,
         }
     }
 }

@@ -263,7 +263,8 @@ impl MusicPlayerApp {
         ui_kit::apply_style(&cc.egui_ctx, theme);
         cc.egui_ctx.set_zoom_factor(config.ui_scale.clamp(0.8, 1.4));
 
-        let audio = AudioEngine::new(config.volume, Lang::from_code(&config.language));
+        let mut audio = AudioEngine::new(config.volume, Lang::from_code(&config.language));
+        audio.set_dsp(config.eq_enabled, config.eq_gains, config.normalize_volume);
         let init_notice = audio
             .init_error()
             .map(|e| e.to_string())
@@ -6104,6 +6105,106 @@ impl MusicPlayerApp {
                                             &mut self.config.resume_last_track,
                                         ) {
                                             self.config.save();
+                                        }
+
+                                        if settings_toggle_row(
+                                            ui,
+                                            theme,
+                                            self.tr("settings_normalize_volume"),
+                                            &mut self.config.normalize_volume,
+                                        ) {
+                                            self.config.save();
+                                            self.audio.set_dsp(
+                                                self.config.eq_enabled,
+                                                self.config.eq_gains,
+                                                self.config.normalize_volume,
+                                            );
+                                        }
+                                        if settings_toggle_row(
+                                            ui,
+                                            theme,
+                                            self.tr("settings_equalizer"),
+                                            &mut self.config.eq_enabled,
+                                        ) {
+                                            self.config.save();
+                                            self.audio.set_dsp(
+                                                self.config.eq_enabled,
+                                                self.config.eq_gains,
+                                                self.config.normalize_volume,
+                                            );
+                                        }
+                                        if self.config.eq_enabled {
+                                            let mut eq_changed = false;
+                                            settings_card(ui, theme, |ui| {
+                                                ui.set_min_width(ui.available_width());
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                                    for (i, freq) in
+                                                        crate::audio::EQ_FREQS.iter().enumerate()
+                                                    {
+                                                        ui.vertical(|ui| {
+                                                            ui.set_width(30.0);
+                                                            ui.set_height(130.0);
+                                                            let mut g: f32 = self.config.eq_gains[i];
+                                                            let resp = ui.add(
+                                                                egui::Slider::vertical(
+                                                                    egui::Slider::new(
+                                                                        &mut g,
+                                                                        -12.0..=12.0,
+                                                                    )
+                                                                    .text(""),
+                                                                ),
+                                                            );
+                                                            if resp.changed() {
+                                                                self.config.eq_gains[i] =
+                                                                    (g * 2.0).round() / 2.0;
+                                                            }
+                                                            if resp.drag_stopped() {
+                                                                eq_changed = true;
+                                                            }
+                                                        });
+                                                        ui.vertical(|ui| {
+                                                            ui.add_space(134.0);
+                                                            ui.label(
+                                                                egui::RichText::new(if *freq >= 1000.0 {
+                                                                    format!("{}k", *freq as i32 / 1000)
+                                                                } else {
+                                                                    format!("{freq:.0}")
+                                                                })
+                                                                .size(10.0)
+                                                                .color(theme.text_muted),
+                                                            );
+                                                        });
+                                                    }
+                                                    ui.with_layout(
+                                                        Layout::top_down(Align::Center),
+                                                        |ui| {
+                                                            ui.add_space(48.0);
+                                                            if ui_kit::button(
+                                                                ui,
+                                                                theme,
+                                                                self.tr("settings_eq_reset"),
+                                                                None,
+                                                                ButtonVariant::Secondary,
+                                                                24.0,
+                                                            )
+                                                            .clicked()
+                                                            {
+                                                                self.config.eq_gains = [0.0; 10];
+                                                                eq_changed = true;
+                                                            }
+                                                        },
+                                                    );
+                                                });
+                                            });
+                                            if eq_changed {
+                                                self.config.save();
+                                                self.audio.set_dsp(
+                                                    self.config.eq_enabled,
+                                                    self.config.eq_gains,
+                                                    self.config.normalize_volume,
+                                                );
+                                            }
                                         }
                                     }
                                     SettingsTab::Library => {
