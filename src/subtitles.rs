@@ -774,6 +774,30 @@ mod tests {
     }
 
     #[test]
+    fn embedded_unsynced_lyrics_load_without_sidecar_or_cache() {
+        let p = Path::new("C:\\RustMusicLyricsTest\\no_sidecar_track.flac");
+        // No sidecar file exists for this path; no LRC cache either.
+
+        // Plain multi-line lyrics
+        let t = load_subtitles_for_track(p, Some("첫 번째 줄\n\n후렴구\n\n두 번째 줄"));
+        assert!(!t.is_empty());
+        assert!(!t.is_synced);
+        assert_eq!(t.source, SubtitleSource::EmbeddedUnsynced);
+        assert_eq!(t.lines.len(), 5); // blank lines preserved as separators
+        assert!(t.active_line_index_with_fallback(30.0, 200.0, 0).is_some());
+
+        // Lyrics with [Verse]/[Chorus] section headers (not timestamps)
+        let t = load_subtitles_for_track(p, Some("[Verse 1]\n가사 one\n[Chorus]\n가사 two"));
+        assert!(!t.is_empty(), "section-header lyrics must not vanish");
+        assert!(!t.is_synced);
+
+        // Single line
+        let t = load_subtitles_for_track(p, Some("한 줄 가사"));
+        assert!(!t.is_empty());
+        assert!(!t.is_synced);
+    }
+
+    #[test]
     fn test_parse_srt() {
         let sample = "1\n00:00:01,000 --> 00:00:04,500\n안녕하세요\n\n2\n00:00:06,000 --> 00:00:09,000\n<i>두 번째</i> 자막\n";
         let track = parse_srt_or_vtt(sample);

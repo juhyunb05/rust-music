@@ -233,7 +233,7 @@ impl Track {
                             }
                             ItemKey::Unknown(raw_k) => {
                                 let kl = raw_k.to_ascii_lowercase();
-                                if kl.contains("lyric") || kl == "uslt" || kl == "sylt" {
+                                if is_lyrics_tag_key(&kl) {
                                     if embedded_lyrics
                                         .as_ref()
                                         .is_none_or(|l| l.len() < val_str.len())
@@ -487,6 +487,23 @@ fn tokenize_query(query: &str) -> Vec<String> {
     tokens
 }
 
+/// Does a lowercased tag key hold lyrics? "UNSYNCEDLYRICS", "LYRICS", "lyrics-xxx",
+/// "USLT", "SYLT" qualify; "LYRICIST" (the writer's name) does not.
+fn is_lyrics_tag_key(lowered_key: &str) -> bool {
+    (lowered_key.contains("lyric") || lowered_key == "uslt" || lowered_key == "sylt")
+        && !lowered_key.contains("lyricist")
+}
+
+/// Tracks cached before the scanner read lyrics from unknown tag keys keep
+/// `embedded_lyrics: None` forever while size/mtime stay unchanged, so force a
+/// one-time re-parse for any cached track whose tags clearly hold lyrics.
+fn cached_track_needs_lyrics_reparse(t: &Track) -> bool {
+    t.embedded_lyrics.is_none()
+        && t.all_tags.iter().any(|(k, v)| {
+            !v.trim().is_empty() && is_lyrics_tag_key(&k.to_ascii_lowercase())
+        })
+}
+
 fn format_item_key(key: &ItemKey) -> String {
     match key {
         ItemKey::Unknown(raw) => raw.clone(),
@@ -637,6 +654,7 @@ pub fn scan_directories_async(
                     && mt == cached.modified_secs
                     && mt != 0
                     && cached.duration_secs > 0.0
+                    && !cached_track_needs_lyrics_reparse(cached)
                 {
                     cached_hits.push(cached.clone());
                     continue;
@@ -1072,6 +1090,35 @@ mod tests {
         )
         .to_lowercase();
         t
+    }
+
+    #[test]
+    fn stale_cache_tracks_with_lyrics_tags_get_reparsed() {
+        // FLAC "UNSYNCEDLYRICS" / ID3v2 "LYRICS" arrive as unknown tag keys;
+        // tracks cached before the scanner read them must be re-parsed once.
+        let mut t = sample_track();
+        t.embedded_lyrics = None;
+        t.all_tags = vec![("UNSYNCEDLYRICS".to_string(), "가사 줄들".to_string())];
+        assert!(cached_track_needs_lyrics_reparse(&t));
+
+        t.all_tags = vec![("Lyrics [Id3v2]".to_string(), "가사".to_string())];
+        assert!(cached_track_needs_lyrics_reparse(&t));
+
+        // Already has embedded lyrics, or no lyrics tag: reuse cache.
+        t.embedded_lyrics = Some("가사".to_string());
+        assert!(!cached_track_needs_lyrics_reparse(&t));
+        t.embedded_lyrics = None;
+        t.all_tags = vec![("Publisher".to_string(), "EDAM".to_string())];
+        assert!(!cached_track_needs_lyrics_reparse(&t));
+
+        // "LYRICIST" holds the writer's name, not lyrics: never re-parses.
+        t.all_tags = vec![("Lyricist".to_string(), "Junny".to_string())];
+        assert!(!cached_track_needs_lyrics_reparse(&t));
+
+        assert!(is_lyrics_tag_key("unsyncedlyrics"));
+        assert!(is_lyrics_tag_key("lyrics-xxx"));
+        assert!(is_lyrics_tag_key("uslt"));
+        assert!(!is_lyrics_tag_key("lyricist"));
     }
 
     #[test]
