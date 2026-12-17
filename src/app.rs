@@ -5025,15 +5025,10 @@ impl MusicPlayerApp {
                                 })
                                 .response;
 
-                            let click_resp = row_resp.interact(Sense::click());
-                            if self.subtitles.is_synced {
-                                let ts = format_timestamp(line.start_secs);
-                                click_resp
-                                    .clone()
-                                    .on_hover_text(self.tr("tip_seek_to").replace("{ts}", &ts));
-                                if click_resp.clicked() {
-                                    seek_to = Some(line.start_secs);
-                                }
+                            if self.subtitles.is_synced
+                                && row_resp.interact(Sense::click()).clicked()
+                            {
+                                seek_to = Some(line.start_secs);
                             }
                             if is_active && should_scroll {
                                 row_resp.scroll_to_me(Some(Align::Center));
