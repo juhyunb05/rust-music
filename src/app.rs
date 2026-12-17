@@ -837,7 +837,7 @@ impl MusicPlayerApp {
                 if let Some(synced) = res.track {
                     self.subtitles = synced;
                     self.subtitle_offset_ms = 0;
-                    self.last_active_sub_idx = None;
+                    self.reset_active_lyric();
                 }
                 self.show_toast(res.message);
             }
@@ -914,7 +914,7 @@ impl MusicPlayerApp {
                     let count = track.lines.len();
                     self.subtitles = track;
                     self.subtitle_offset_ms = 0;
-                    self.last_active_sub_idx = None;
+                    self.reset_active_lyric();
                     self.lyrics_mode = LyricsMode::View;
                     self.show_toast(self.tr("toast_lyrics_loaded").replace("{count}", &count.to_string()));
                 }
@@ -1135,7 +1135,7 @@ impl MusicPlayerApp {
                 self.subtitles =
                     load_subtitles_for_track(&track.path, track.embedded_lyrics.as_deref());
                 self.subtitle_offset_ms = 0;
-                self.last_active_sub_idx = None;
+                self.reset_active_lyric();
                 self.lyrics_rx = None;
                 self.is_fetching_lyrics = false;
                 self.lyrics_mode = LyricsMode::View;
@@ -1384,7 +1384,7 @@ impl MusicPlayerApp {
                 };
                 self.subtitles = track_sub;
                 self.subtitle_offset_ms = 0;
-                self.last_active_sub_idx = None;
+                self.reset_active_lyric();
                 self.show_toast(self.tr("toast_lyrics_saved_meta"));
                 true
             }
@@ -1463,7 +1463,7 @@ impl MusicPlayerApp {
         }
         self.subtitles = track_sub;
         self.subtitle_offset_ms = 0;
-        self.last_active_sub_idx = None;
+        self.reset_active_lyric();
         self.lyrics_mode = LyricsMode::View;
     }
 
@@ -4489,6 +4489,10 @@ impl MusicPlayerApp {
         self.draw_lyrics_body(&mut lyr_ui, true, self.theme.bg_surface);
     }
 
+    fn reset_active_lyric(&mut self) {
+        self.last_active_sub_idx = None;
+    }
+
     fn draw_lyrics_body(&mut self, ui: &mut Ui, standalone: bool, fade_bg: Color32) {
         let theme = self.theme;
         // Real ExtraBold weight for the active lyric (embedded Pretendard).
@@ -4501,6 +4505,16 @@ impl MusicPlayerApp {
             total_secs,
             self.subtitle_offset_ms,
         );
+        const LYRIC_SCROLL_LEAD_SECS: f64 = 0.10;
+        let scroll_idx = if self.config.auto_scroll_subtitles {
+            self.subtitles.active_line_index_with_fallback(
+                pos_secs + LYRIC_SCROLL_LEAD_SECS,
+                total_secs,
+                self.subtitle_offset_ms,
+            )
+        } else {
+            active_idx
+        };
 
         // Header: Title + Status Dot + Edit / Tap-Sync / Settings Buttons
         ui.horizontal(|ui| {
@@ -4786,7 +4800,7 @@ impl MusicPlayerApp {
                     }
                     self.subtitles = parsed;
                     self.subtitle_offset_ms = 0;
-                    self.last_active_sub_idx = None;
+                    self.reset_active_lyric();
                     self.lyrics_mode = LyricsMode::View;
                 }
                 if ui_kit::button(
@@ -4942,7 +4956,10 @@ impl MusicPlayerApp {
                             clicked_row = Some(i);
                         }
                         if is_cur && should_scroll_tap {
-                            resp.scroll_to_me(Some(Align::Center));
+                            resp.scroll_to_me_animation(
+                                Some(Align::Center),
+                                egui::style::ScrollAnimation::new(900.0, egui::Rangef::new(0.16, 0.26)),
+                            );
                         }
                     }
                     ui.add_space(24.0);
@@ -5034,7 +5051,7 @@ impl MusicPlayerApp {
         }
 
         let should_scroll =
-            self.config.auto_scroll_subtitles && active_idx != self.last_active_sub_idx;
+            self.config.auto_scroll_subtitles && scroll_idx != self.last_active_sub_idx;
         let mut seek_to: Option<f64> = None;
         let active_font_size = self.config.subtitle_font_size + 2.0;
         let inactive_font_size = (self.config.subtitle_font_size - 4.5).max(13.5);
@@ -5096,8 +5113,14 @@ impl MusicPlayerApp {
                             {
                                 seek_to = Some(line.start_secs);
                             }
-                            if is_active && should_scroll {
-                                row_resp.scroll_to_me(Some(Align::Center));
+                            if scroll_idx == Some(i) && should_scroll {
+                                row_resp.scroll_to_me_animation(
+                                    Some(Align::Center),
+                                    egui::style::ScrollAnimation::new(
+                                        900.0,
+                                        egui::Rangef::new(0.16, 0.26),
+                                    ),
+                                );
                             }
                         }
                         ui.add_space(40.0);
@@ -5105,7 +5128,7 @@ impl MusicPlayerApp {
             })
             .inner;
 
-        self.last_active_sub_idx = active_idx;
+        self.last_active_sub_idx = scroll_idx;
         if let Some(target_secs) = seek_to {
             if let Err(e) = self.audio.seek(target_secs) {
                 self.show_toast(e);
