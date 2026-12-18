@@ -730,8 +730,9 @@ pub fn scan_directories_async(
     });
 }
 
-/// Disk cache file for a decoded cover thumbnail, keyed by path + mtime + size
-/// so edited files and different sizes never collide.
+/// Disk cache file for a decoded cover image, keyed by path + mtime + size
+/// so edited files and different sizes never collide. `size == 0` means
+/// original resolution: cached as lossless PNG instead of JPEG.
 fn art_cache_file(path: &Path, size: u32) -> PathBuf {
     use std::hash::{Hash, Hasher};
     let (sz, mt) = file_stat(path);
@@ -746,11 +747,14 @@ fn art_cache_file(path: &Path, size: u32) -> PathBuf {
     }
     .join("art_cache");
     let _ = std::fs::create_dir_all(&dir);
-    // JPEG: covers are opaque photos, ~5x smaller than PNG at thumbnail size.
-    dir.join(format!("{:016x}.jpg", h.finish()))
+    // JPEG for thumbnails (covers are opaque photos, ~5x smaller than PNG);
+    // lossless PNG for original-resolution (size 0) loads.
+    let ext = if size == 0 { "png" } else { "jpg" };
+    dir.join(format!("{:016x}.{ext}", h.finish()))
 }
 
 /// Load embedded album cover art (or sidecar cover image in the same folder) as RGBA bytes.
+/// `target_size == 0` returns the original resolution (for the expanded view).
 /// Results are cached on disk so repeat loads skip re-parsing the audio file.
 pub fn load_album_art_rgba(path: &Path, target_size: u32) -> Option<(usize, usize, Vec<u8>)> {
     let cache_file = art_cache_file(path, target_size);
@@ -809,8 +813,18 @@ pub fn load_album_art_rgba(path: &Path, target_size: u32) -> Option<(usize, usiz
 
     let bytes = raw_bytes?;
     let img = image::load_from_memory(&bytes).ok()?;
-    let size = target_size.max(64);
-    let thumb = img.resize_to_fill(size, size, image::imageops::FilterType::Triangle);
+    let thumb = if target_size == 0 {
+        // Original resolution. Cap pathological huge images so one cover
+        // can't blow up GPU memory; real covers are far below this.
+        if img.width() > 4096 || img.height() > 4096 {
+            img.thumbnail(4096, 4096)
+        } else {
+            img
+        }
+    } else {
+        let size = target_size.max(64);
+        img.resize_to_fill(size, size, image::imageops::FilterType::Triangle)
+    };
     let _ = thumb.save(&cache_file);
     let rgba = thumb.to_rgba8();
     let (w, h) = rgba.dimensions();
@@ -1171,6 +1185,33 @@ mod tests {
         assert!(load_album_art_rgba(&fake_audio, 512).is_none());
 
         let _ = std::fs::remove_file(&cache);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn size_zero_loads_original_resolution_and_caches_png() {
+        let dir = std::env::temp_dir().join(format!("rustmusic_art_orig_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_audio = dir.join("song.mp3"); // intentionally nonexistent
+        // Sidecar cover: non-square, bigger than any thumbnail size.
+        image::DynamicImage::new_rgb8(300, 200)
+            .save(dir.join("cover.png"))
+            .unwrap();
+
+        // size 0 keeps the original resolution ...
+        let (w, h, _) = load_album_art_rgba(&fake_audio, 0).unwrap();
+        assert_eq!((w, h), (300, 200));
+        // ... and caches it losslessly under its own key.
+        let cache = art_cache_file(&fake_audio, 0);
+        assert!(cache.to_string_lossy().ends_with(".png"));
+        assert!(cache.is_file());
+
+        // The thumbnail path is unchanged: squared to the target size.
+        let (w, h, _) = load_album_art_rgba(&fake_audio, 192).unwrap();
+        assert_eq!((w, h), (192, 192));
+
+        let _ = std::fs::remove_file(cache);
+        let _ = std::fs::remove_file(art_cache_file(&fake_audio, 192));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

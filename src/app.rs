@@ -237,6 +237,9 @@ pub struct MusicPlayerApp {
     // High-res Now Playing cover art
     album_art: Option<TextureHandle>,
     album_art_path: Option<PathBuf>,
+    // Original-resolution cover, only loaded for the expanded Now Playing view
+    album_art_full: Option<TextureHandle>,
+    album_art_full_path: Option<PathBuf>,
 
     // Async thumbnail cache for Albums / Artists grids
     art_cache: HashMap<PathBuf, Option<TextureHandle>>,
@@ -424,6 +427,8 @@ impl MusicPlayerApp {
             selected_dir_idx: None,
             album_art: None,
             album_art_path: None,
+            album_art_full: None,
+            album_art_full_path: None,
             art_cache: HashMap::new(),
             art_pending: HashSet::new(),
             art_req_tx,
@@ -682,7 +687,13 @@ impl MusicPlayerApp {
                     TextureOptions::LINEAR,
                 )
             });
-            if size >= 512 {
+            if size == 0 {
+                // Original-resolution cover for the expanded view: apply only
+                // if it's still the current track.
+                if self.album_art_path.as_ref() == Some(&path) {
+                    self.album_art_full = tex;
+                }
+            } else if size >= 512 {
                 // High-res now-playing cover: apply only if it's still the current track.
                 if self.album_art_path.as_ref() == Some(&path) {
                     self.album_art = tex;
@@ -1485,14 +1496,26 @@ impl MusicPlayerApp {
             .playing_track_idx
             .and_then(|i| self.tracks.get(i))
             .map(|t| t.path.clone());
-        if current_path == self.album_art_path {
-            return;
+        if current_path != self.album_art_path {
+            self.album_art_path = current_path.clone();
+            self.album_art = None;
+            self.album_art_full = None;
+            self.album_art_full_path = None;
+            // Load off the UI thread; poll_art_thumbs applies the result.
+            if let Some(path) = current_path {
+                let _ = self.art_req_tx.send((path, 512));
+            }
         }
-        self.album_art_path = current_path.clone();
-        self.album_art = None;
-        // Load off the UI thread; poll_art_thumbs applies the result.
-        if let Some(path) = current_path {
-            let _ = self.art_req_tx.send((path, 512));
+        // The expanded view shows original-resolution art; request it lazily
+        // (marked by album_art_full_path so a track without art isn't retried
+        // every frame) so normal playback keeps using the 512px cover.
+        if self.now_playing_expanded {
+            if let Some(ref path) = self.album_art_path {
+                if self.album_art_full_path.as_ref() != Some(path) {
+                    self.album_art_full_path = Some(path.clone());
+                    let _ = self.art_req_tx.send((path.clone(), 0));
+                }
+            }
         }
     }
 
@@ -5892,15 +5915,13 @@ impl MusicPlayerApp {
         left_ui.add_space(((left_inner.height() - art_size - fixed_h) * 0.30).max(0.0));
         left_ui.vertical_centered(|ui| {
             let (art_rect, _) = ui.allocate_exact_size(Vec2::splat(art_size), Sense::hover());
-            if self.album_art.is_some() {
-                ui_kit::paint_rounded_art(
-                    ui,
-                    art_rect,
-                    theme,
-                    self.album_art.as_ref(),
-                    14,
-                    Icon::MusicNote,
-                );
+            // Prefer the original-resolution cover; fall back to the 512px one.
+            let art = self
+                .album_art_full
+                .as_ref()
+                .or(self.album_art.as_ref());
+            if art.is_some() {
+                ui_kit::paint_rounded_art(ui, art_rect, theme, art, 14, Icon::MusicNote);
             } else {
                 ui_kit::paint_album_tile(
                     ui,
@@ -6022,6 +6043,8 @@ impl MusicPlayerApp {
                 // Seek bar spans 1.2x the album art width, never wider than the pane.
                 let seek_w = (art_size * 1.2).min(left_inner.width());
                 ui.horizontal(|ui| {
+                    // Center it like the album art and transport row below
+                    ui.add_space(((ui.available_width() - seek_w) * 0.5).max(0.0));
                     self.draw_seek_bar(ui, theme, seek_w);
                 });
                 ui.add_space(4.0 * vscale);
