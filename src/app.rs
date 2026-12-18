@@ -1541,7 +1541,7 @@ impl MusicPlayerApp {
             .filter(|l| !l.text.trim().is_empty())
             .map(|l| {
                 let ts = if self.subtitles.is_synced && source_lines.is_none() {
-                    Some(l.start_secs)
+                    l.start_secs
                 } else {
                     None
                 };
@@ -1616,43 +1616,22 @@ impl MusicPlayerApp {
     }
 
     fn save_tap_sync_result(&mut self, to_metadata: bool) {
-        if let Some(idx) = self
+        // Unstamped lines are kept as plain lyric lines (saved verbatim, in
+        // their original position) instead of blocking the save. Lines are
+        // never reordered by timestamp.
+        let lines: Vec<SubtitleLine> = self
             .tap_sync_lines
             .iter()
-            .position(|(ts, txt)| ts.is_none() && !txt.trim().is_empty())
-        {
-            let remaining = self
-                .tap_sync_lines
-                .iter()
-                .filter(|(ts, txt)| ts.is_none() && !txt.trim().is_empty())
-                .count();
-            self.tap_sync_cursor = idx;
-            self.show_toast(
-                self.tr("toast_tap_incomplete")
-                    .replace("{count}", &remaining.to_string()),
-            );
-            return;
-        }
-        let mut lines: Vec<SubtitleLine> = self
-            .tap_sync_lines
-            .iter()
-            .filter_map(|(ts_opt, txt)| {
-                ts_opt.map(|ts| SubtitleLine {
-                    start_secs: ts,
-                    end_secs: None,
-                    text: txt.clone(),
-                })
+            .map(|(ts_opt, txt)| SubtitleLine {
+                start_secs: *ts_opt,
+                end_secs: None,
+                text: txt.clone(),
             })
             .collect();
-        if lines.is_empty() {
+        if !lines.iter().any(|l| l.start_secs.is_some()) {
             self.show_toast(self.tr("toast_need_timing"));
             return;
         }
-        lines.sort_by(|a, b| {
-            a.start_secs
-                .partial_cmp(&b.start_secs)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
         let mut track_sub = SubtitleTrack {
             lines,
             is_synced: true,
@@ -5942,7 +5921,10 @@ impl MusicPlayerApp {
                             if self.subtitles.is_synced
                                 && row_resp.interact(Sense::click()).clicked()
                             {
-                                seek_to = Some(line.start_secs);
+                                // Plain lines without a timestamp are not seek targets.
+                                if let Some(start) = line.start_secs {
+                                    seek_to = Some(start);
+                                }
                             }
                             if scroll_idx == Some(i) && should_scroll {
                                 row_resp.scroll_to_me_animation(

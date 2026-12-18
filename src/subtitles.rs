@@ -8,8 +8,10 @@ use std::sync::mpsc::Sender;
 
 #[derive(Debug, Clone)]
 pub struct SubtitleLine {
-    /// Start time in seconds
-    pub start_secs: f64,
+    /// Start time in seconds; `None` for plain lyric lines without a timestamp.
+    /// Such lines are kept in their original position for display but never
+    /// become active or seek targets.
+    pub start_secs: Option<f64>,
     /// Optional end time in seconds (present in SRT/VTT; inferred from next line in LRC)
     pub end_secs: Option<f64>,
     /// Display text
@@ -84,7 +86,10 @@ impl SubtitleTrack {
                 if i > 0 {
                     out.push('\n');
                 }
-                out.push_str(&format!("[{}]{}", format_timestamp(line.start_secs), line.text));
+                match line.start_secs {
+                    Some(ts) => out.push_str(&format!("[{}]{}", format_timestamp(ts), line.text)),
+                    None => out.push_str(&line.text),
+                }
             }
             out
         } else {
@@ -101,7 +106,10 @@ impl SubtitleTrack {
         if self.is_synced {
             self.lines
                 .iter()
-                .map(|l| format!("[{}]{}", format_timestamp(l.start_secs), l.text))
+                .map(|l| match l.start_secs {
+                    Some(ts) => format!("[{}]{}", format_timestamp(ts), l.text),
+                    None => l.text.clone(),
+                })
                 .collect::<Vec<_>>()
                 .join("\n")
         } else {
@@ -122,7 +130,7 @@ impl SubtitleTrack {
         let lines: Vec<SubtitleLine> = raw
             .lines()
             .map(|l| SubtitleLine {
-                start_secs: 0.0,
+                start_secs: None,
                 end_secs: None,
                 text: l.trim_end().to_string(),
             })
@@ -137,6 +145,10 @@ impl SubtitleTrack {
 
     /// Returns the index of the currently active subtitle line for `position_secs`
     /// with user-specified `user_offset_ms` applied.
+    ///
+    /// Lines keep their original file order (plain lines without timestamps may
+    /// be interleaved), so the active line is the timestamped line with the
+    /// greatest start time <= t. Plain lines never become active.
     pub fn active_line_index(&self, position_secs: f64, user_offset_ms: i64) -> Option<usize> {
         if self.lines.is_empty() || !self.is_synced {
             return None;
@@ -145,19 +157,13 @@ impl SubtitleTrack {
         let t = position_secs + total_offset_secs;
 
         let mut active: Option<usize> = None;
+        let mut best_start = f64::NEG_INFINITY;
         for (i, line) in self.lines.iter().enumerate() {
-            if line.start_secs <= t {
-                if let Some(end) = line.end_secs {
-                    if t <= end {
-                        active = Some(i);
-                    } else if active == Some(i) {
-                        active = None;
-                    }
-                } else {
+            if let Some(start) = line.start_secs {
+                if start <= t && start > best_start {
+                    best_start = start;
                     active = Some(i);
                 }
-            } else {
-                break;
             }
         }
 
@@ -396,21 +402,24 @@ pub fn parse_lrc(content: &str) -> SubtitleTrack {
             let text = strip_enhanced_lrc_tags(cursor.trim());
             for ts in timestamps {
                 lines.push(SubtitleLine {
-                    start_secs: ts,
+                    start_secs: Some(ts),
                     end_secs: None,
                     text: text.clone(),
                 });
             }
+        } else if !line.starts_with('[') {
+            // Plain lyric line without a timestamp: keep it in its original
+            // position (metadata tags like [ar:...] are still skipped above).
+            lines.push(SubtitleLine {
+                start_secs: None,
+                end_secs: None,
+                text: line.to_string(),
+            });
         }
     }
 
-    lines.sort_by(|a, b| {
-        a.start_secs
-            .partial_cmp(&b.start_secs)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-
-    let is_synced = !lines.is_empty();
+    // Never reorder: lines are displayed and stored in their original order.
+    let is_synced = lines.iter().any(|l| l.start_secs.is_some());
     SubtitleTrack {
         lines,
         is_synced,
@@ -501,19 +510,14 @@ pub fn parse_srt_or_vtt(content: &str) -> SubtitleTrack {
 
         if !text_lines.is_empty() {
             lines.push(SubtitleLine {
-                start_secs,
+                start_secs: Some(start_secs),
                 end_secs: Some(end_secs),
                 text: text_lines.join("\n"),
             });
         }
     }
 
-    lines.sort_by(|a, b| {
-        a.start_secs
-            .partial_cmp(&b.start_secs)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-
+    // Never reorder: cues are displayed in their original file order.
     let is_synced = !lines.is_empty();
     SubtitleTrack {
         lines,
@@ -560,7 +564,7 @@ fn parse_plain_lyrics(content: &str) -> Vec<SubtitleLine> {
     content
         .lines()
         .map(|l| SubtitleLine {
-            start_secs: 0.0,
+            start_secs: None,
             end_secs: None,
             text: l.trim_end().to_string(),
         })
@@ -603,11 +607,13 @@ pub fn save_lrc_sidecar(
         buf.push_str(&format!("[offset:{}]\n", track.file_offset_ms));
     }
     for line in &track.lines {
-        buf.push_str(&format!(
-            "[{}]{}\n",
-            format_timestamp(line.start_secs),
-            line.text
-        ));
+        match line.start_secs {
+            Some(ts) => buf.push_str(&format!("[{}]{}\n", format_timestamp(ts), line.text)),
+            None => {
+                buf.push_str(&line.text);
+                buf.push('\n');
+            }
+        }
     }
     std::fs::write(&out_path, &buf)
         .map_err(|e| tr(lang, "err_lrc_save").replace("{msg}", &e.to_string()))?;
@@ -857,12 +863,59 @@ mod tests {
         let track = parse_lrc(sample);
         assert!(track.is_synced);
         assert_eq!(track.lines.len(), 4);
+        // Lines keep file order (NOT sorted by timestamp):
+        //   idx0 = 1.5s 첫 번째 줄, idx1 = 5.0s 후렴구,
+        //   idx2 = 15.0s 후렴구,   idx3 = 10.25s 두 번째 줄
+        assert_eq!(track.lines[0].text, "첫 번째 줄");
+        assert_eq!(track.lines[2].text, "후렴구");
+        assert_eq!(track.lines[3].text, "두 번째 줄");
+        // Lookup still follows timestamps: the active line is the one with the
+        // greatest start <= t, regardless of its position in the file.
         assert_eq!(track.active_line_index(0.5, 0), None);
         assert_eq!(track.active_line_index(2.0, 0), Some(0));
         assert_eq!(track.active_line_index(6.0, 0), Some(1));
-        assert_eq!(track.active_line_index(11.0, 0), Some(2));
-        assert_eq!(track.lines[2].text, "두 번째 줄");
-        assert_eq!(track.active_line_index(16.0, 0), Some(3));
+        assert_eq!(track.active_line_index(11.0, 0), Some(3));
+        assert_eq!(track.active_line_index(16.0, 0), Some(2));
+    }
+
+    #[test]
+    fn test_mixed_lrc_keeps_order_and_plain_lines_are_display_only() {
+        // User case: plain lines between timestamped lines must keep their
+        // original position, never become active, and survive a save round-trip.
+        let sample = "[11:12.12]안녕하세요\n아니신가요\n[11:14.12]그래요";
+        let track = parse_lrc(sample);
+        assert!(track.is_synced);
+        assert_eq!(track.lines.len(), 3);
+        assert_eq!(track.lines[0].text, "안녕하세요");
+        assert_eq!(track.lines[1].start_secs, None);
+        assert_eq!(track.lines[1].text, "아니신가요");
+        assert_eq!(track.lines[2].text, "그래요");
+
+        // While "안녕하세요" is active, the plain line below it is not.
+        assert_eq!(track.active_line_index(672.5, 0), Some(0));
+        // Next timestamp jumps straight to "그래요".
+        assert_eq!(track.active_line_index(674.5, 0), Some(2));
+        // Before any timestamp: nothing active.
+        assert_eq!(track.active_line_index(600.0, 0), None);
+
+        // Saving and re-parsing keeps the plain line verbatim, in place.
+        let saved = track.to_lrc_string();
+        assert_eq!(saved, "[11:12.12]안녕하세요\n아니신가요\n[11:14.12]그래요");
+        let reparsed = parse_lrc(&saved);
+        assert_eq!(reparsed.lines.len(), 3);
+        assert_eq!(reparsed.lines[1].start_secs, None);
+        assert_eq!(reparsed.to_editable_text(), saved);
+    }
+
+    #[test]
+    fn test_unsorted_lrc_is_not_reordered() {
+        // Deliberately out-of-order timestamps: display order must stay as written.
+        let track = parse_lrc("[00:10.00]두 번째\n[00:05.00]첫 번째");
+        assert_eq!(track.lines[0].text, "두 번째");
+        assert_eq!(track.lines[1].text, "첫 번째");
+        // Lookup follows timestamps, not file position.
+        assert_eq!(track.active_line_index(6.0, 0), Some(1));
+        assert_eq!(track.active_line_index(11.0, 0), Some(0));
     }
 
     #[test]

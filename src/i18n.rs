@@ -105,7 +105,7 @@ fn tr_ko(key: &str) -> Option<&'static str> {
         "toast_no_track" => "재생 중인 곡이 없습니다.",
         "toast_track_missing" => "재생 중인 곡을 찾을 수 없습니다.",
         "toast_lyrics_saved_meta" => "가사가 메타데이터에 저장되었습니다.",
-        "toast_tap_incomplete" => "타이밍이 없는 {count}줄이 있어 저장하지 않았습니다. 전부 찍은 뒤 저장하세요.",
+
         "toast_need_timing" => "최소 1줄 이상 타이밍을 지정하세요.",
         "toast_lrc_saved" => "동기화 가사(.lrc) 저장 완료",
         "tip_lyrics_panel" => "실시간 가사 패널 토글",
@@ -425,7 +425,7 @@ fn tr_en(key: &str) -> Option<&'static str> {
         "toast_no_track" => "No track is playing.",
         "toast_track_missing" => "Current track not found.",
         "toast_lyrics_saved_meta" => "Lyrics saved to metadata.",
-        "toast_tap_incomplete" => "{count} line(s) have no timing. Stamp them all first.",
+
         "toast_need_timing" => "Set timing for at least one line.",
         "toast_lrc_saved" => "Synced lyrics (.lrc) saved",
         "tip_lyrics_panel" => "Toggle live lyrics panel",
@@ -745,7 +745,7 @@ fn tr_ja(key: &str) -> Option<&'static str> {
         "toast_no_track" => "再生中の曲がありません。",
         "toast_track_missing" => "再生中の曲が見つかりません。",
         "toast_lyrics_saved_meta" => "歌詞をメタデータに保存しました。",
-        "toast_tap_incomplete" => "タイミング未設定の{count}行があるため保存しませんでした。",
+
         "toast_need_timing" => "最低1行のタイミングを指定してください。",
         "toast_lrc_saved" => "同期歌詞（.lrc）を保存しました",
         "tip_lyrics_panel" => "リアルタイム歌詞パネル切替",
@@ -1065,7 +1065,7 @@ fn tr_zh(key: &str) -> Option<&'static str> {
         "toast_no_track" => "当前没有播放的歌曲。",
         "toast_track_missing" => "找不到当前播放的歌曲。",
         "toast_lyrics_saved_meta" => "歌词已保存到元数据。",
-        "toast_tap_incomplete" => "有{count}行未打点，暂未保存。请全部打点后再保存。",
+
         "toast_need_timing" => "请至少指定一行的时序。",
         "toast_lrc_saved" => "同步歌词（.lrc）已保存",
         "tip_lyrics_panel" => "切换实时歌词面板",
@@ -1385,7 +1385,7 @@ fn tr_es(key: &str) -> Option<&'static str> {
         "toast_no_track" => "No hay ninguna canción en reproducción.",
         "toast_track_missing" => "No se encuentra la canción actual.",
         "toast_lyrics_saved_meta" => "Letra guardada en los metadatos.",
-        "toast_tap_incomplete" => "{count} línea(s) sin tiempo. Márcalas todas primero.",
+
         "toast_need_timing" => "Marca el tiempo de al menos una línea.",
         "toast_lrc_saved" => "Letra sincronizada (.lrc) guardada",
         "tip_lyrics_panel" => "Mostrar/ocultar panel de letra",
@@ -1705,7 +1705,7 @@ fn tr_de(key: &str) -> Option<&'static str> {
         "toast_no_track" => "Es läuft kein Titel.",
         "toast_track_missing" => "Aktueller Titel nicht gefunden.",
         "toast_lyrics_saved_meta" => "Songtext in Metadaten gespeichert.",
-        "toast_tap_incomplete" => "{count} Zeile(n) ohne Timing. Bitte erst alle setzen.",
+
         "toast_need_timing" => "Timing für mindestens eine Zeile setzen.",
         "toast_lrc_saved" => "Synchroner Songtext (.lrc) gespeichert",
         "tip_lyrics_panel" => "Live-Songtext ein-/ausblenden",
@@ -2025,7 +2025,7 @@ fn tr_fr(key: &str) -> Option<&'static str> {
         "toast_no_track" => "Aucun morceau en cours.",
         "toast_track_missing" => "Morceau actuel introuvable.",
         "toast_lyrics_saved_meta" => "Paroles enregistrées dans les métadonnées.",
-        "toast_tap_incomplete" => "{count} ligne(s) sans minutage. Réglez-les toutes d'abord.",
+
         "toast_need_timing" => "Réglez le minutage d'au moins une ligne.",
         "toast_lrc_saved" => "Paroles synchronisées (.lrc) enregistrées",
         "tip_lyrics_panel" => "Afficher/masquer les paroles",
