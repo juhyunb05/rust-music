@@ -933,7 +933,6 @@ fn score_candidate(
     profile: &TasteProfile,
     stat: Option<&TrackListenStat>,
     liked: bool,
-    now_unix: u64,
 ) -> Scored {
     let key = path_key(&track.path);
     let jitter = hash_unit(&key);
@@ -963,14 +962,6 @@ fn score_candidate(
     let mood_w = profile.moods.get(mood).copied().unwrap_or(0.0);
     let sim = similarity(features, &profile.centroid);
 
-    let unplayed = stat.map_or(true, |s| s.plays == 0 && s.listened_secs < 5.0);
-    let recent_pen = stat.map_or(0.0, |s| {
-        if s.last_played_unix == 0 {
-            return 0.0;
-        }
-        let days = now_unix.saturating_sub(s.last_played_unix) as f32 / 86400.0;
-        (-days / 1.8).exp()
-    });
     let skip_pen = stat.map_or(0.0, |s| {
         let total = s.plays + s.skipped;
         if total == 0 {
@@ -986,9 +977,7 @@ fn score_candidate(
         let c_artist = 0.28 * artist_w;
         let c_mood = 0.20 * mood_w;
         let c_genre = 0.16 * genre_w;
-        let fresh = if unplayed { 0.06 } else { 0.02 };
-        let score = c_sim + c_artist + c_mood + c_genre + fresh + liked_bonus
-            - 0.38 * recent_pen
+        let score = c_sim + c_artist + c_mood + c_genre + liked_bonus
             - skip_pen
             + 0.015 * jitter;
         let mut best = (c_sim, RecReason::Similar);
@@ -1009,8 +998,6 @@ fn score_candidate(
         (score, reason)
     } else {
         let score = 0.5 + liked_bonus
-            + if unplayed { 0.04 } else { 0.0 }
-            - 0.38 * recent_pen
             - skip_pen
             + 0.08 * jitter;
         let reason = if liked { RecReason::Liked } else { RecReason::New };
@@ -1126,7 +1113,7 @@ pub fn build_home_data(
         let (feat, mood) = effective_features(t, store);
         let stat = history.tracks.get(&key);
         let liked = liked_set.contains(&key);
-        scored.push(score_candidate(i, t, &feat, &mood, &profile, stat, liked, now_unix));
+        scored.push(score_candidate(i, t, &feat, &mood, &profile, stat, liked));
     }
 
     // Representative top track for each mood mix
@@ -1482,7 +1469,7 @@ mod tests {
 
         assert!(data.has_signal);
         assert_eq!(data.recs.len(), 3);
-        assert_eq!(data.recs[0].track_idx, 1, "expected same-artist rock track first");
+        assert_eq!(data.recs[0].track_idx, 0, "liked taste-matching track first");
         assert_eq!(
             data.recs.last().unwrap().track_idx,
             2,
