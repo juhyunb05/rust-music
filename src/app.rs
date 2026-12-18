@@ -5931,7 +5931,7 @@ impl MusicPlayerApp {
     fn draw_expanded_now_playing(&mut self, ui: &mut Ui, body_rect: Rect) {
         let theme = self.theme;
         let card = Rect::from_min_max(
-            Pos2::new(body_rect.left() + 12.0, body_rect.top() + 12.0),
+            Pos2::new(body_rect.left() + 12.0, body_rect.top() + 0.0),
             Pos2::new(body_rect.right() - 12.0, body_rect.bottom() - 12.0),
         );
         ui.painter()
