@@ -4200,7 +4200,13 @@ impl MusicPlayerApp {
                         ui_kit::paint_rounded_art(ui, art_rect, theme, art_tex.as_ref(), 5, Icon::MusicNote);
                         x += w_art;
 
-                        let num_center = Pos2::new(x + 18.0, cy);
+                        // Without the number column (All Songs), the play icon and
+                        // equalizer would sit on the title, so overlay them on the art
+                        let num_center = if show_num {
+                            Pos2::new(x + 18.0, cy)
+                        } else {
+                            Pos2::new(x - w_art * 0.5, cy)
+                        };
                         if is_playing && is_audio_playing {
                             ui_kit::paint_mini_equalizer(painter, num_center, theme.accent_text, now_time);
                         } else if row_hovered {
