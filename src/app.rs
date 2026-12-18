@@ -4008,7 +4008,7 @@ impl MusicPlayerApp {
             let pad = 8.0;
             let art_sz = card_w - pad * 2.0;
             let card_h = pad + art_sz + 8.0 + 18.0 + 17.0 + pad;
-            ScrollArea::horizontal()
+            let artist_albums_out = ScrollArea::horizontal()
                 .id_salt("artist_albums_scroll")
                 .auto_shrink([false, true])
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
@@ -4060,6 +4060,7 @@ impl MusicPlayerApp {
                         }
                     });
                 });
+            self.paint_row_fades(ui, &artist_albums_out, ui.min_rect(), theme.bg_surface);
             if let Some((name, album_artist)) = opened_album {
                 self.artist_open_album = Some((name, album_artist));
                 self.rebuild_filter();
@@ -4669,7 +4670,7 @@ impl MusicPlayerApp {
 
         ui.add_space(6.0);
         let query_lower = self.search_query.trim().to_lowercase();
-        ScrollArea::vertical()
+        let metadata_out = ScrollArea::vertical()
             .id_salt("music_metadata_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -4772,6 +4773,7 @@ impl MusicPlayerApp {
                     &query_lower,
                 );
             });
+        self.paint_scroll_fades(ui, &metadata_out, theme.bg_surface);
     }
 
     fn commit_metadata_edit(&mut self, track_idx: usize, path: &Path) {
@@ -5050,7 +5052,7 @@ impl MusicPlayerApp {
             return;
         }
 
-        ScrollArea::vertical()
+        let queue_out = ScrollArea::vertical()
             .id_salt("queue_scroll")
             .show(ui, |ui| {
                 for (n, idx) in upcoming.iter().enumerate() {
@@ -5085,6 +5087,7 @@ impl MusicPlayerApp {
                     }
                 }
             });
+        self.paint_scroll_fades(ui, &queue_out, theme.bg_surface);
     }
 
     fn panel_tab(ui: &mut Ui, theme: Theme, label: &str, selected: bool) -> bool {
@@ -5510,7 +5513,7 @@ impl MusicPlayerApp {
                 .inner_margin(egui::Margin::same(10))
                 .show(ui, |ui| {
                     ui.set_min_size(Vec2::new(ui.available_width(), editor_h));
-                    ScrollArea::vertical()
+                    let lyrics_editor_out = ScrollArea::vertical()
                         .id_salt("lyrics_editor_scroll")
                         .max_height(editor_h - 4.0)
                         .auto_shrink([false, false])
@@ -5523,6 +5526,7 @@ impl MusicPlayerApp {
                                     .hint_text(editor_hint),
                             );
                         });
+                    self.paint_scroll_fades(ui, &lyrics_editor_out, theme.bg_surface);
                 });
 
             ui.horizontal_wrapped(|ui| {
@@ -5667,7 +5671,7 @@ impl MusicPlayerApp {
             let mut clicked_row: Option<usize> = None;
             let cursor = self.tap_sync_cursor;
 
-            ScrollArea::vertical()
+            let tap_sync_out = ScrollArea::vertical()
                 .id_salt("tap_sync_scroll")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
@@ -5729,6 +5733,7 @@ impl MusicPlayerApp {
                     }
                     ui.add_space(24.0);
                 });
+                self.paint_scroll_fades(ui, &tap_sync_out, theme.bg_surface);
 
             self.last_tap_sync_cursor = self.tap_sync_cursor;
             if let Some(i) = clicked_row {
@@ -6719,7 +6724,7 @@ impl MusicPlayerApp {
                                 }
                             });
                         });
-                    ScrollArea::vertical()
+                    let settings_tab_out = ScrollArea::vertical()
                         .id_salt("settings_tab_scroll")
                         .auto_shrink([false, false])
                         .max_height(364.0)
@@ -6947,7 +6952,7 @@ impl MusicPlayerApp {
                                                         .color(theme.text_muted),
                                                 );
                                             } else {
-                                                ScrollArea::vertical()
+                                                let settings_folders_out = ScrollArea::vertical()
                                                     .id_salt("settings_folders_scroll")
                                                     .max_height(110.0)
                                                     .show(ui, |ui| {
@@ -7298,6 +7303,7 @@ impl MusicPlayerApp {
                                 }
                             });
                         });
+                    self.paint_scroll_fades(ui, &settings_tab_out, theme.bg_surface);
                 });
             });
     }
