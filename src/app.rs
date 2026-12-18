@@ -1973,7 +1973,7 @@ impl MusicPlayerApp {
             Pos2::new(inner.right(), (inner.bottom() - bottom_h).max(inner.top() + 120.0)),
         );
         let bot_rect = Rect::from_min_max(
-            Pos2::new(inner.left(), nav_rect.bottom() + 6.0),
+            Pos2::new(inner.left(), nav_rect.bottom() + 2.0),
             inner.max,
         );
 
