@@ -31,11 +31,11 @@ impl Theme {
     pub fn dark() -> Self {
         Self {
             dark: true,
-            bg_shell: Color32::from_rgb(17, 17, 21),
-            bg_surface: Color32::from_rgb(24, 24, 30),
-            bg_elevated: Color32::from_rgb(33, 33, 41),
-            bg_lyrics: Color32::from_rgb(20, 20, 26),
-            bg_input: Color32::from_rgb(30, 30, 38),
+            bg_shell: Color32::from_rgb(17, 17, 17),
+            bg_surface: Color32::from_rgb(24, 24, 24),
+            bg_elevated: Color32::from_rgb(33, 33, 33),
+            bg_lyrics: Color32::from_rgb(20, 20, 20),
+            bg_input: Color32::from_rgb(30, 30, 30),
             hover_fill: Color32::from_rgba_unmultiplied(255, 255, 255, 1),
             active_fill: Color32::from_rgba_unmultiplied(255, 255, 255, 28),
             row_selected: Color32::from_rgba_unmultiplied(250, 45, 72, 34),
@@ -55,11 +55,11 @@ impl Theme {
     pub fn light() -> Self {
         Self {
             dark: false,
-            bg_shell: Color32::from_rgb(243, 243, 247),
+            bg_shell: Color32::from_rgb(243, 243, 243),
             bg_surface: Color32::from_rgb(255, 255, 255),
-            bg_elevated: Color32::from_rgb(247, 247, 250),
-            bg_lyrics: Color32::from_rgb(249, 249, 252),
-            bg_input: Color32::from_rgb(236, 236, 242),
+            bg_elevated: Color32::from_rgb(247, 247, 247),
+            bg_lyrics: Color32::from_rgb(249, 249, 249),
+            bg_input: Color32::from_rgb(236, 236, 236),
             hover_fill: Color32::from_rgba_unmultiplied(0, 0, 0, 11),
             active_fill: Color32::from_rgba_unmultiplied(0, 0, 0, 20),
             row_selected: Color32::from_rgba_unmultiplied(225, 29, 72, 22),
