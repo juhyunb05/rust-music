@@ -6988,6 +6988,7 @@ impl MusicPlayerApp {
                                                             });
                                                         }
                                                     });
+                                                self.paint_scroll_fades(ui, &settings_folders_out, theme.bg_surface);
                                             }
                                         });
                                         if let Some(idx) = remove_idx {
