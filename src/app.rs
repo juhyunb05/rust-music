@@ -1967,7 +1967,10 @@ impl MusicPlayerApp {
             .len();
         let total_rect = ui.available_rect_before_wrap();
         let inner = total_rect.shrink2(Vec2::new(10.0, 6.0));
-        let bottom_h = 114.0;
+        // Reserve just the bottom action row (10px spacer + 28px buttons, plus
+        // the 4px progress bar and its 8px spacing while scanning) so the nav
+        // list ends 4px above the Rescan/Settings buttons.
+        let bottom_h = if self.is_scanning { 54.0 } else { 42.0 };
         let nav_rect = Rect::from_min_max(
             inner.min,
             Pos2::new(inner.right(), (inner.bottom() - bottom_h).max(inner.top() + 120.0)),
@@ -1982,13 +1985,20 @@ impl MusicPlayerApp {
                 .max_rect(nav_rect)
                 .layout(Layout::top_down(Align::Min)),
         );
-        nav_ui.set_clip_rect(nav_rect);
+        // Extend the clip right by the sidebar's 10px margin so the nav scroll
+        // bar can live there instead of over the list.
+        nav_ui.set_clip_rect(Rect::from_min_max(
+            nav_rect.min,
+            Pos2::new(total_rect.right(), nav_rect.bottom()),
+        ));
         nav_ui.spacing_mut().item_spacing = Vec2::new(8.0, 3.0);
 
-        ScrollArea::vertical()
+        let mut band = Self::band_ui(&mut nav_ui, 10.0);
+        let nav_out = ScrollArea::vertical()
             .id_salt("sidebar_nav_scroll")
             .auto_shrink([false, false])
-            .show(&mut nav_ui, |ui| {
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+            .show(&mut band, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 3.0);
 
                 if ui_kit::sidebar_nav_item(
@@ -2158,6 +2168,8 @@ impl MusicPlayerApp {
                     self.active_view = ActiveView::Directories;
                 }
             });
+        // The sidebar sits directly on the window shell background.
+        self.paint_scroll_fades(&nav_ui, &nav_out, theme.bg_shell, 0.0, 0.0);
 
         // Bottom quiet utility actions
         let mut bot_ui = ui.new_child(
@@ -2305,14 +2317,50 @@ impl MusicPlayerApp {
         }
     }
 
+    /// Wrap `ui` in a child ui extended `band` px to the right, so a ScrollArea
+    /// shown in it keeps its scroll bar inside the panel's right margin instead
+    /// of floating over the content. Sets `floating_allocated_width = band` here;
+    /// the ScrollArea must also be `AlwaysVisible`, because egui ties the
+    /// allocation to bar visibility and a bar that hides on short lists would
+    /// otherwise make the content width oscillate (and misalign table headers).
+    fn band_ui(ui: &mut Ui, band: f32) -> Ui {
+        let max_rect = Rect::from_min_max(
+            ui.cursor().min,
+            Pos2::new(ui.max_rect().right() + band, ui.max_rect().bottom()),
+        );
+        let mut wide = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(max_rect)
+                .layout(*ui.layout()),
+        );
+        wide.style_mut().spacing.scroll.floating_allocated_width = band;
+        wide
+    }
+
     /// Top/bottom gradient fades over a vertical ScrollArea, like the lyrics panel.
-    fn paint_scroll_fades(&self, ui: &Ui, out: &egui::scroll_area::ScrollAreaOutput<()>, bg: Color32) {
-        // Span the full card width (the 20px layout insets are still card surface).
-        let rect = out.inner_rect.expand2(Vec2::new(20.0, 0.0));
-        if rect.height() <= 70.0 {
+    /// `expand_l`/`expand_r` widen the fade past the viewport sides for full-bleed
+    /// content (home rows escape the card's left inset). Keep `expand_r` at 0.0 so
+    /// the fade never reaches into the scroll-bar band on the right.
+    fn paint_scroll_fades(
+        &self,
+        ui: &Ui,
+        out: &egui::scroll_area::ScrollAreaOutput<()>,
+        bg: Color32,
+        expand_l: f32,
+        expand_r: f32,
+    ) {
+        let viewport = out.inner_rect;
+        if viewport.height() <= 70.0 {
             return;
         }
-        let max_scroll = (out.content_size.y - rect.height()).max(0.0);
+        // Extend past the viewport by clip_rect_margin (the band content is
+        // clipped to) and by the full-bleed amounts, so no content escapes unfaded.
+        let m = ui.visuals().clip_rect_margin;
+        let rect = Rect::from_min_max(
+            Pos2::new(viewport.left() - expand_l, viewport.top() - m),
+            Pos2::new(viewport.right() + expand_r, viewport.bottom() + m),
+        );
+        let max_scroll = (out.content_size.y - viewport.height()).max(0.0);
         let top = (out.state.offset.y / 20.0).clamp(0.0, 1.0);
         let bot = ((max_scroll - out.state.offset.y) / 20.0).clamp(0.0, 1.0);
         let h = 28.0_f32.min(rect.height() * 0.25);
@@ -2347,7 +2395,9 @@ impl MusicPlayerApp {
 
     fn draw_home_view(&mut self, ui: &mut Ui) {
         let theme = self.theme;
-        let card_w = ui.max_rect().width() + 40.0;
+        // Full-bleed rows escape the 20px left inset, but stop at the content's
+        // right edge (the scroll-bar band occupies the card's right inset).
+        let card_w = ui.max_rect().width() + 20.0;
         let content_left = ui.max_rect().left();
         self.ensure_home_data(ui.ctx());
         let Some(home) = self.home_data.clone() else {
@@ -2666,10 +2716,12 @@ impl MusicPlayerApp {
             Vec::new()
         };
 
+        let mut band = Self::band_ui(ui, 20.0);
         let home_out = ScrollArea::vertical()
             .id_salt("home_scroll")
             .auto_shrink([false, false])
-            .show(ui, |ui| {
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+            .show(&mut band, |ui| {
                 ui.add_space(16.0);
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 12.0);
 
@@ -3174,7 +3226,7 @@ impl MusicPlayerApp {
                 });
             });
 
-        self.paint_scroll_fades(ui, &home_out, theme.bg_surface);
+        self.paint_scroll_fades(ui, &home_out, theme.bg_surface, 20.0, 0.0);
 
         if let Some(pos) = rec_pos_req.or(if play_all_req { Some(0) } else { None }) {
             let queue: Vec<usize> = home.recs.iter().map(|r| r.track_idx).collect();
@@ -3484,10 +3536,12 @@ impl MusicPlayerApp {
 
         let mut opened_album: Option<(String, String)> = None;
 
+        let mut band = Self::band_ui(ui, 20.0);
         let albums_out = ScrollArea::vertical()
             .id_salt("albums_grid_scroll")
             .auto_shrink([false, false])
-            .show(ui, |ui| {
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+            .show(&mut band, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(gap, gap);
                 for chunk in groups.chunks(cols) {
                     ui.horizontal(|ui| {
@@ -3552,7 +3606,7 @@ impl MusicPlayerApp {
                 }
             });
 
-        self.paint_scroll_fades(ui, &albums_out, theme.bg_surface);
+        self.paint_scroll_fades(ui, &albums_out, theme.bg_surface, 0.0, 0.0);
 
         if let Some((name, album_artist)) = opened_album {
             self.active_view = ActiveView::AlbumDetail(name, album_artist);
@@ -3777,10 +3831,12 @@ impl MusicPlayerApp {
 
         let mut opened_artist: Option<String> = None;
 
+        let mut band = Self::band_ui(ui, 20.0);
         let artists_out = ScrollArea::vertical()
             .id_salt("artists_grid_scroll")
             .auto_shrink([false, false])
-            .show(ui, |ui| {
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+            .show(&mut band, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(gap, gap);
                 for chunk in groups.chunks(cols) {
                     ui.horizontal(|ui| {
@@ -3845,7 +3901,7 @@ impl MusicPlayerApp {
                 }
             });
 
-        self.paint_scroll_fades(ui, &artists_out, theme.bg_surface);
+        self.paint_scroll_fades(ui, &artists_out, theme.bg_surface, 0.0, 0.0);
 
         if let Some(name) = opened_artist {
             self.active_view = ActiveView::ArtistDetail(name);
@@ -4175,10 +4231,12 @@ impl MusicPlayerApp {
             .map(|(i, p)| (i, p.name.clone()))
             .collect();
 
+        let mut band = Self::band_ui(ui, 20.0);
         let table_out = ScrollArea::vertical()
             .id_salt(scroll_id)
             .auto_shrink([false, false])
-            .show_rows(ui, row_h, num_rows, |ui, row_range| {
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+            .show_rows(&mut band, row_h, num_rows, |ui, row_range| {
                 ui.spacing_mut().item_spacing.y = 1.0;
                 for vis_row in row_range {
                     let track_idx = self.filtered_indices[vis_row];
@@ -4437,7 +4495,7 @@ impl MusicPlayerApp {
                 }
             });
 
-        self.paint_scroll_fades(ui, &table_out, theme.bg_surface);
+        self.paint_scroll_fades(ui, &table_out, theme.bg_surface, 0.0, 0.0);
 
         if let Some(p) = like_toggle_path {
             self.toggle_like(&p);
@@ -4773,7 +4831,8 @@ impl MusicPlayerApp {
                     &query_lower,
                 );
             });
-        self.paint_scroll_fades(ui, &metadata_out, theme.bg_surface);
+        // Right panel surface is bg_lyrics.
+        self.paint_scroll_fades(ui, &metadata_out, theme.bg_lyrics, 0.0, 0.0);
     }
 
     fn commit_metadata_edit(&mut self, track_idx: usize, path: &Path) {
@@ -5087,7 +5146,8 @@ impl MusicPlayerApp {
                     }
                 }
             });
-        self.paint_scroll_fades(ui, &queue_out, theme.bg_surface);
+        // Right panel surface is bg_lyrics.
+        self.paint_scroll_fades(ui, &queue_out, theme.bg_lyrics, 0.0, 0.0);
     }
 
     fn panel_tab(ui: &mut Ui, theme: Theme, label: &str, selected: bool) -> bool {
@@ -5526,7 +5586,8 @@ impl MusicPlayerApp {
                                     .hint_text(editor_hint),
                             );
                         });
-                    self.paint_scroll_fades(ui, &lyrics_editor_out, theme.bg_surface);
+                    // The editor frame fills bg_input; stay inside the frame.
+                    self.paint_scroll_fades(ui, &lyrics_editor_out, theme.bg_input, 0.0, 0.0);
                 });
 
             ui.horizontal_wrapped(|ui| {
@@ -5733,7 +5794,7 @@ impl MusicPlayerApp {
                     }
                     ui.add_space(24.0);
                 });
-                self.paint_scroll_fades(ui, &tap_sync_out, theme.bg_surface);
+                self.paint_scroll_fades(ui, &tap_sync_out, fade_bg, 0.0, 0.0);
 
             self.last_tap_sync_cursor = self.tap_sync_cursor;
             if let Some(i) = clicked_row {
@@ -6988,7 +7049,7 @@ impl MusicPlayerApp {
                                                             });
                                                         }
                                                     });
-                                                self.paint_scroll_fades(ui, &settings_folders_out, theme.bg_surface);
+                                                self.paint_scroll_fades(ui, &settings_folders_out, theme.bg_elevated, 0.0, 0.0);
                                             }
                                         });
                                         if let Some(idx) = remove_idx {
@@ -7304,7 +7365,7 @@ impl MusicPlayerApp {
                                 }
                             });
                         });
-                    self.paint_scroll_fades(ui, &settings_tab_out, theme.bg_surface);
+                    self.paint_scroll_fades(ui, &settings_tab_out, theme.bg_surface, 0.0, 0.0);
                 });
             });
     }
