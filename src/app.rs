@@ -5711,6 +5711,22 @@ impl MusicPlayerApp {
             let mut clicked_row: Option<usize> = None;
             let cursor = self.tap_sync_cursor;
 
+            // Fixed-width cell for the timestamp column: reserve the worst-case
+            // width (unstamped "--:--.--" placeholder vs 3-digit-minute
+            // "000:00.00") so stamping a line never shifts the lyrics column.
+            let ts_font = FontId::new(11.5, egui::FontFamily::Proportional);
+            let ts_cell_w = ui
+                .painter()
+                .layout_no_wrap("--:--.--".to_string(), ts_font.clone(), Color32::WHITE)
+                .size()
+                .x
+                .max(
+                    ui.painter()
+                        .layout_no_wrap("000:00.00".to_string(), ts_font, Color32::WHITE)
+                        .size()
+                        .x,
+                );
+
             let tap_sync_out = ScrollArea::vertical()
                 .id_salt("tap_sync_scroll")
                 .auto_shrink([false, false])
@@ -5732,17 +5748,23 @@ impl MusicPlayerApp {
                                 ui.horizontal_top(|ui| {
                                     ui.spacing_mut().item_spacing.x = 10.0;
                                     let ts_lbl = ts_opt
-                                        .map(|t| format!("[{}]", format_timestamp(t)))
-                                        .unwrap_or_else(|| "[--:--.--]".to_string());
-                                    ui.label(
-                                        egui::RichText::new(ts_lbl)
-                                            .size(11.5)
-                                            .color(if ts_opt.is_some() {
-                                                theme.accent_text
-                                            } else {
-                                                theme.text_muted
-                                            }),
-                                    );
+                                        .map(|t| format_timestamp(t))
+                                        .unwrap_or_else(|| "--:--.--".to_string());
+                                    // Time cell keeps its own fixed width, separate
+                                    // from the lyrics column, so stamping a line
+                                    // (or digit-width changes) never shifts the text.
+                                    ui.horizontal(|ui| {
+                                        ui.set_width(ts_cell_w);
+                                        ui.label(
+                                            egui::RichText::new(ts_lbl)
+                                                .size(11.5)
+                                                .color(if ts_opt.is_some() {
+                                                    theme.accent_text
+                                                } else {
+                                                    theme.text_muted
+                                                }),
+                                        );
+                                    });
                                     let family = if is_cur {
                                         lyric_bold.clone()
                                     } else {
