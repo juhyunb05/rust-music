@@ -654,6 +654,34 @@ struct LrcLibRecord {
     duration: Option<f64>,
 }
 
+// NetEase Cloud Music unofficial API shapes (verified against the live API).
+#[derive(Deserialize)]
+struct NetEaseSearchResponse {
+    result: Option<NetEaseSearchResult>,
+}
+
+#[derive(Deserialize)]
+struct NetEaseSearchResult {
+    songs: Option<Vec<NetEaseSong>>,
+}
+
+#[derive(Deserialize)]
+struct NetEaseSong {
+    id: i64,
+    /// Duration in milliseconds
+    duration: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct NetEaseLyricResponse {
+    lrc: Option<NetEaseLrc>,
+}
+
+#[derive(Deserialize)]
+struct NetEaseLrc {
+    lyric: Option<String>,
+}
+
 /// Clean noisy track titles/artists (e.g. "Artist - Album_01 - Song (Feat. X)") for better LRCLIB matching
 fn clean_query_part(s: &str) -> String {
     let mut out = s.trim().to_string();
@@ -709,36 +737,86 @@ pub fn fetch_synced_lyrics_async(
             }
         }
 
+        let q = if clean_artist.is_empty() {
+            clean_title.clone()
+        } else {
+            format!("{} {}", clean_artist, clean_title)
+        };
+
         // 2. Fallback search via /api/search picking closest duration match with syncedLyrics
-        if synced_lrc.is_none() {
-            let q = if clean_artist.is_empty() {
-                clean_title.clone()
-            } else {
-                format!("{} {}", clean_artist, clean_title)
-            };
-            if !q.trim().is_empty() {
-                if let Ok(resp) = agent.get("https://lrclib.net/api/search").query("q", &q).call() {
-                    if let Ok(list) = resp.into_json::<Vec<LrcLibRecord>>() {
-                        let best = list
-                            .into_iter()
-                            .filter(|r| {
-                                r.synced_lyrics
-                                    .as_ref()
-                                    .is_some_and(|s| !s.trim().is_empty())
-                            })
-                            .min_by(|a, b| {
-                                let da = a
-                                    .duration
-                                    .map(|d| (d - duration_secs).abs())
-                                    .unwrap_or(9999.0);
-                                let db = b
-                                    .duration
-                                    .map(|d| (d - duration_secs).abs())
-                                    .unwrap_or(9999.0);
-                                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-                            });
-                        if let Some(rec) = best {
-                            synced_lrc = rec.synced_lyrics;
+        if synced_lrc.is_none() && !q.trim().is_empty() {
+            if let Ok(resp) = agent.get("https://lrclib.net/api/search").query("q", &q).call() {
+                if let Ok(list) = resp.into_json::<Vec<LrcLibRecord>>() {
+                    let best = list
+                        .into_iter()
+                        .filter(|r| {
+                            r.synced_lyrics
+                                .as_ref()
+                                .is_some_and(|s| !s.trim().is_empty())
+                        })
+                        .min_by(|a, b| {
+                            let da = a
+                                .duration
+                                .map(|d| (d - duration_secs).abs())
+                                .unwrap_or(9999.0);
+                            let db = b
+                                .duration
+                                .map(|d| (d - duration_secs).abs())
+                                .unwrap_or(9999.0);
+                            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                        });
+                    if let Some(rec) = best {
+                        synced_lrc = rec.synced_lyrics;
+                    }
+                }
+            }
+        }
+
+        // 3. Last-resort fallback: NetEase Cloud Music (unofficial API, de facto
+        // standard for open-source players; broader K-pop/C-pop coverage). Search,
+        // then try synced LRC for the candidates closest to the track's duration.
+        if synced_lrc.is_none() && !q.trim().is_empty() {
+            let ne_agent = ureq::AgentBuilder::new()
+                .timeout(std::time::Duration::from_secs(8))
+                .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+                .build();
+            if let Ok(resp) = ne_agent
+                .get("https://music.163.com/api/search/get")
+                .query("s", &q)
+                .query("type", "1")
+                .query("limit", "10")
+                .call()
+            {
+                if let Ok(search) = resp.into_json::<NetEaseSearchResponse>() {
+                    let mut songs = search.result.and_then(|r| r.songs).unwrap_or_default();
+                    songs.sort_by(|a, b| {
+                        let da = a
+                            .duration
+                            .map(|d| (d as f64 / 1000.0 - duration_secs).abs())
+                            .unwrap_or(9999.0);
+                        let db = b
+                            .duration
+                            .map(|d| (d as f64 / 1000.0 - duration_secs).abs())
+                            .unwrap_or(9999.0);
+                        da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                    for song in songs.into_iter().take(3) {
+                        if let Ok(resp) = ne_agent
+                            .get("https://music.163.com/api/song/lyric")
+                            .query("id", &song.id.to_string())
+                            .query("lv", "-1")
+                            .query("kv", "-1")
+                            .query("tv", "-1")
+                            .call()
+                        {
+                            if let Ok(lrc_resp) = resp.into_json::<NetEaseLyricResponse>() {
+                                if let Some(lrc) = lrc_resp.lrc.and_then(|l| l.lyric) {
+                                    if !lrc.trim().is_empty() {
+                                        synced_lrc = Some(lrc);
+                                        break;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -821,5 +899,36 @@ mod tests {
         assert_eq!(track.active_line_index(5.0, 0), None);
         assert_eq!(track.active_line_index(7.0, 0), Some(1));
         assert_eq!(track.lines[1].text, "두 번째 자막");
+    }
+
+    #[test]
+    fn netease_fallback_json_shapes_parse() {
+        // Shapes captured from the live API (search + song/lyric endpoints).
+        let search: NetEaseSearchResponse = serde_json::from_str(
+            r#"{"result":{"songs":[{"id":2028319492,"name":"Dynamite (Live)",
+                "duration":232124,"artists":[{"name":"BTS"}]}],
+                "hasMore":true,"songCount":213},"code":200}"#,
+        )
+        .unwrap();
+        let songs = search.result.unwrap().songs.unwrap();
+        assert_eq!(songs[0].id, 2028319492);
+        assert_eq!(songs[0].duration, Some(232124));
+
+        let lyric: NetEaseLyricResponse =
+            serde_json::from_str(r#"{"lrc":{"version":6,"lyric":"[00:19.43]Cos ah ah"},"code":200}"#)
+                .unwrap();
+        assert_eq!(lyric.lrc.unwrap().lyric.unwrap(), "[00:19.43]Cos ah ah");
+
+        // Song without synced lyrics: `lrc` missing, or present but empty.
+        let missing: NetEaseLyricResponse = serde_json::from_str(r#"{"code":200}"#).unwrap();
+        assert!(missing.lrc.is_none());
+        let blank: NetEaseLyricResponse =
+            serde_json::from_str(r#"{"lrc":{"version":0,"lyric":""}}"#).unwrap();
+        assert_eq!(blank.lrc.unwrap().lyric.unwrap(), "");
+
+        // Malformed/partial payloads must not panic the fetch thread.
+        let bad: Result<NetEaseSearchResponse, _> = serde_json::from_str(r#"{"code":404}"#);
+        assert!(bad.is_ok()); // result: Option => missing field is fine
+        assert!(bad.unwrap().result.is_none());
     }
 }
