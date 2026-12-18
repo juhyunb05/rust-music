@@ -5163,41 +5163,38 @@ impl MusicPlayerApp {
             active_idx
         };
 
-        // Header: Title + Status Dot + Edit / Tap-Sync / Settings Buttons
-        ui.horizontal(|ui| {
-            let hdr_title = match self.lyrics_mode {
-                LyricsMode::View if standalone => self.tr("lyrics_title"),
-                LyricsMode::View => "",
-                LyricsMode::Edit => self.tr("lyrics_edit"),
-                LyricsMode::TapSync => self.tr("lyrics_tapsync"),
-            };
-            if !hdr_title.is_empty() {
-                ui.label(
-                    egui::RichText::new(hdr_title)
-                        .size(16.0)
-                        .strong()
-                        .color(theme.text_primary),
-                );
-                ui.add_space(4.0);
+        // Header: title + status dot + lyrics-source toggle (left) | font /
+        // settings / tap-sync / edit buttons (right). The right group is
+        // right-aligned, and on narrow panes its allocated rect can end up
+        // smaller than the buttons, so they overflow leftward on top of the
+        // left-hand content. Measure both sides and collapse left elements in
+        // stages (status text -> dot only, toggle label -> icon, then title)
+        // so the row always fits.
+        let hdr_title = match self.lyrics_mode {
+            LyricsMode::View if standalone => self.tr("lyrics_title"),
+            LyricsMode::View => "",
+            LyricsMode::Edit => self.tr("lyrics_edit"),
+            LyricsMode::TapSync => self.tr("lyrics_tapsync"),
+        };
+        let is_view = self.lyrics_mode == LyricsMode::View;
+        let (dot_col, status_txt) = if is_view {
+            if self.is_fetching_lyrics {
+                (theme.accent_text, self.tr("lyrics_fetching"))
+            } else if self.subtitles.is_synced {
+                (theme.green, self.tr("lyrics_synced"))
+            } else if !self.subtitles.is_empty() {
+                (theme.text_muted, self.tr("lyrics_plain"))
+            } else {
+                (theme.text_muted, "")
             }
-            if self.lyrics_mode == LyricsMode::View {
-                let (dot_col, status_txt) = if self.is_fetching_lyrics {
-                    (theme.accent_text, self.tr("lyrics_fetching"))
-                } else if self.subtitles.is_synced {
-                    (theme.green, self.tr("lyrics_synced"))
-                } else if !self.subtitles.is_empty() {
-                    (theme.text_muted, self.tr("lyrics_plain"))
-                } else {
-                    (theme.text_muted, "")
-                };
-                if !status_txt.is_empty() {
-                    let (dr, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                    ui.painter().circle_filled(dr.center(), 3.2, dot_col);
-                    ui.label(egui::RichText::new(status_txt).size(11.0).color(theme.text_muted))
-                        .on_hover_text(self.subtitles.source.label(self.lang()));
-                }
-                // Toggle between online/cached lyrics and the file's embedded metadata lyrics.
-                if let Some(track) = self.playing_track_idx.and_then(|i| self.tracks.get(i)) {
+        } else {
+            (theme.text_muted, "")
+        };
+        // Toggle between online/cached lyrics and the file's embedded metadata lyrics.
+        let toggle: Option<(&'static str, Icon, &'static str)> = if is_view {
+            self.playing_track_idx
+                .and_then(|i| self.tracks.get(i))
+                .and_then(|track| {
                     let has_embedded = track
                         .embedded_lyrics
                         .as_ref()
@@ -5212,8 +5209,8 @@ impl MusicPlayerApp {
                         && (!showing_embedded
                             || lrc_cache_file_for(&track.path).is_file()
                             || track.has_sidecar_subtitle);
-                    if can_toggle {
-                        let (label, icon, tip) = if showing_embedded {
+                    can_toggle.then(|| {
+                        if showing_embedded {
                             (
                                 self.tr("lyrics_toggle_online"),
                                 Icon::Refresh,
@@ -5225,13 +5222,94 @@ impl MusicPlayerApp {
                                 Icon::Lyrics,
                                 self.tr("tip_lyrics_toggle_embedded"),
                             )
-                        };
-                        if ui_kit::button(ui, theme, label, Some(icon), ButtonVariant::Secondary, 24.0)
+                        }
+                    })
+                })
+        } else {
+            None
+        };
+
+        // Pick the widest header tier that fits: 0 full, 1 compact, 2 minimal.
+        let sp = ui.spacing().item_spacing.x;
+        let galley_w = |txt: &str, size: f32| {
+            ui.painter()
+                .layout_no_wrap(txt.to_string(), FontId::proportional(size), Color32::WHITE)
+                .size()
+                .x
+        };
+        // Right group: A-/A+ text buttons + three 28px icon buttons + six px gaps.
+        let right_w = ui_kit::measure_button_width(ui, "A-", None, 28.0)
+            + ui_kit::measure_button_width(ui, "A+", None, 28.0)
+            + 3.0 * 28.0
+            + 4.0 * 6.0;
+        // +10 slack: the bold-synthesized title renders slightly wider than regular.
+        let title_w = if hdr_title.is_empty() {
+            0.0
+        } else {
+            galley_w(hdr_title, 16.0) + 10.0
+        };
+        let has_status = is_view && !status_txt.is_empty();
+        let mut full: Vec<f32> = Vec::new();
+        if title_w > 0.0 {
+            full.extend_from_slice(&[title_w, 4.0]);
+        }
+        if has_status {
+            full.extend_from_slice(&[8.0, galley_w(status_txt, 11.0)]);
+        }
+        if let Some((label, icon, _)) = toggle {
+            full.push(ui_kit::measure_button_width(ui, label, Some(icon), 24.0));
+        }
+        let mut compact: Vec<f32> = Vec::new();
+        if title_w > 0.0 {
+            compact.extend_from_slice(&[title_w, 4.0]);
+        }
+        if has_status {
+            compact.push(8.0); // dot only; the status text moves to its tooltip
+        }
+        if toggle.is_some() {
+            compact.push(24.0); // icon-only toggle
+        }
+        let minimal: Vec<f32> = if toggle.is_some() { vec![24.0] } else { vec![] };
+        let tier = lyrics_header_tier(
+            [&full, &compact, &minimal],
+            sp,
+            right_w,
+            ui.available_width(),
+        );
+
+        ui.horizontal(|ui| {
+            if tier != 2 && title_w > 0.0 {
+                ui.label(
+                    egui::RichText::new(hdr_title)
+                        .size(16.0)
+                        .strong()
+                        .color(theme.text_primary),
+                );
+                ui.add_space(4.0);
+            }
+            if is_view {
+                if has_status && tier != 2 {
+                    let (dr, dot_resp) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                    ui.painter().circle_filled(dr.center(), 3.2, dot_col);
+                    if tier == 0 {
+                        ui.label(egui::RichText::new(status_txt).size(11.0).color(theme.text_muted))
+                            .on_hover_text(self.subtitles.source.label(self.lang()));
+                    } else {
+                        dot_resp.on_hover_text(self.subtitles.source.label(self.lang()));
+                    }
+                }
+                if let Some((label, icon, tip)) = toggle {
+                    let clicked = if tier == 0 {
+                        ui_kit::button(ui, theme, label, Some(icon), ButtonVariant::Secondary, 24.0)
                             .on_hover_text(tip)
                             .clicked()
-                        {
-                            self.toggle_embedded_lyrics();
-                        }
+                    } else {
+                        ui_kit::icon_button(ui, theme, icon, false, 24.0, 12.0)
+                            .on_hover_text(tip)
+                            .clicked()
+                    };
+                    if clicked {
+                        self.toggle_embedded_lyrics();
                     }
                 }
             }
@@ -8002,6 +8080,24 @@ impl eframe::App for MusicPlayerApp {
     }
 }
 
+/// Picks the widest lyrics-header tier (0 = full, 1 = compact, 2 = minimal)
+/// whose left-hand items plus the right-aligned action group fit in `avail` px.
+/// Each tier is a list of item widths; consecutive widgets — and the gap
+/// before the right group — are separated by `sp` px of item spacing.
+fn lyrics_header_tier(tiers: [&[f32]; 3], sp: f32, right_w: f32, avail: f32) -> usize {
+    for (i, items) in tiers.iter().enumerate() {
+        let left = if items.is_empty() {
+            0.0
+        } else {
+            items.iter().sum::<f32>() + sp * (items.len() as f32 - 1.0) + sp
+        };
+        if left + right_w <= avail {
+            return i;
+        }
+    }
+    2
+}
+
 fn settings_section_label(ui: &mut Ui, theme: Theme, text: &str) {
     ui.add_space(4.0);
     ui.label(
@@ -8270,5 +8366,32 @@ mod tests {
 
         let (pos, idx) = h.prev_candidate(&resolve).unwrap();
         assert_eq!((pos, idx), (0, 0));
+    }
+
+    #[test]
+    fn lyrics_header_tier_picks_first_fitting_tier() {
+        let sp = 8.0;
+        let right = 190.0;
+        // Full: title 100 + space 4, dot 8 + status 60, labeled toggle 130
+        // -> 302 + 4*8 + 8 + 190 = 532
+        let full = [100.0f32, 4.0, 8.0, 60.0, 130.0];
+        // Compact: title + space, dot, icon-only toggle
+        // -> 136 + 3*8 + 8 + 190 = 358
+        let compact = [100.0f32, 4.0, 8.0, 24.0];
+        // Minimal: icon-only toggle -> 24 + 8 + 190 = 222
+        let minimal = [24.0f32];
+        let tiers = [&full[..], &compact[..], &minimal[..]];
+
+        assert_eq!(lyrics_header_tier(tiers, sp, right, 532.0), 0);
+        assert_eq!(lyrics_header_tier(tiers, sp, right, 531.0), 1);
+        assert_eq!(lyrics_header_tier(tiers, sp, right, 358.0), 1);
+        assert_eq!(lyrics_header_tier(tiers, sp, right, 357.0), 2);
+        // Below even the minimal tier: last resort, still 2.
+        assert_eq!(lyrics_header_tier(tiers, sp, right, 222.0), 2);
+        assert_eq!(lyrics_header_tier(tiers, sp, right, 100.0), 2);
+
+        // An empty tier only needs room for the right group.
+        let empty_tiers: [&[f32]; 3] = [&[], &[24.0], &[24.0]];
+        assert_eq!(lyrics_header_tier(empty_tiers, sp, right, 190.0), 0);
     }
 }
