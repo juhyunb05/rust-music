@@ -5545,7 +5545,29 @@ impl MusicPlayerApp {
                     .size(11.5)
                     .color(theme.text_secondary),
             );
-            let editor_h = (ui.available_height() - 44.0).max(120.0);
+            // Reserve the exact height the button row below needs: it wraps on
+            // narrow panes, and the editor frame adds 20px of inner margin plus
+            // 8px item spacing. The pane clips overflow, so under-reserving cuts
+            // the buttons off.
+            let btn_specs: [(&str, Option<Icon>); 3] = [
+                (self.tr("btn_save_metadata"), Some(Icon::Check)),
+                (self.tr("btn_save_lrc"), None),
+                (self.tr("btn_cancel"), None),
+            ];
+            let avail_w = ui.available_width();
+            let mut btn_rows = 1usize;
+            let mut used_w = 0.0f32;
+            for (label, icon) in btn_specs {
+                let w = ui_kit::measure_button_width(ui, label, icon, 30.0);
+                if used_w > 0.0 && used_w + 8.0 + w > avail_w {
+                    btn_rows += 1;
+                    used_w = w;
+                } else {
+                    used_w += if used_w > 0.0 { 8.0 } else { 0.0 } + w;
+                }
+            }
+            let btn_row_h = btn_rows as f32 * 30.0 + (btn_rows as f32 - 1.0) * 8.0;
+            let editor_h = (ui.available_height() - 28.0 - btn_row_h).max(120.0);
             egui::Frame::NONE
                 .fill(theme.bg_input)
                 .corner_radius(CornerRadius::same(10))
@@ -5611,19 +5633,6 @@ impl MusicPlayerApp {
                     self.subtitle_offset_ms = 0;
                     self.reset_active_lyric();
                     self.lyrics_mode = LyricsMode::View;
-                }
-                if ui_kit::button(
-                    ui,
-                    theme,
-                    self.tr("lyrics_tapsync"),
-                    Some(Icon::SyncTap),
-                    ButtonVariant::Secondary,
-                    30.0,
-                )
-                .clicked()
-                {
-                    let parsed = SubtitleTrack::parse_from_editor_text(&self.lyrics_editor_text);
-                    self.enter_tap_sync_mode(Some(&parsed.lines));
                 }
                 if ui_kit::button(ui, theme, self.tr("btn_cancel"), None, ButtonVariant::Ghost, 30.0).clicked() {
                     self.lyrics_mode = LyricsMode::View;
