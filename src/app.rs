@@ -5644,7 +5644,7 @@ impl MusicPlayerApp {
                 if ui_kit::button(
                     ui,
                     theme,
-                    &self.tr("btn_stamp").replace("{count}", &format_timestamp(pos_secs)),
+                    self.tr("btn_stamp"),
                     Some(Icon::SyncTap),
                     ButtonVariant::Primary,
                     30.0,
