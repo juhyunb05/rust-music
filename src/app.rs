@@ -1,7 +1,10 @@
 use crate::i18n::{tr, Lang};
 use crate::apple_ui::{self as ui_kit, ButtonVariant, Icon, Theme};
 use crate::audio::{AudioEngine, PlaybackState};
-use crate::config::{default_right_panel_width, default_sidebar_width, AppConfig, RepeatMode, ThemeMode};
+use crate::config::{
+    default_right_panel_width, default_sidebar_width, AppConfig, CloudSourceConfig,
+    CloudSourceKind, RepeatMode, ThemeMode,
+};
 use crate::metadata::{
     format_duration, library_cache_path, load_album_art_rgba, load_library_cache_streaming, matches_text_query,
     rename_track_files, save_embedded_lyrics, save_library_cache_async, save_track_metadata,
@@ -321,6 +324,28 @@ pub struct MusicPlayerApp {
     show_search_help: bool,
     focus_search_requested: bool,
     startup_frames: u32,
+
+    // Cloud storage state
+    selected_cloud_idx: Option<usize>,
+    show_add_cloud_modal: bool,
+    cloud_draft_kind: CloudSourceKind,
+    cloud_draft_name: String,
+    cloud_draft_url: String,
+    cloud_draft_user: String,
+    cloud_draft_pass: String,
+    cloud_draft_client_id: String,
+    cloud_draft_client_secret: String,
+    cloud_draft_folder_id: String,
+    cloud_oauth_rx: Option<Receiver<Result<crate::cloud::GDriveTokens, String>>>,
+    cloud_oauth_pending: bool,
+    cloud_dl_rx: Option<
+        Receiver<(
+            usize,
+            HistoryOp,
+            Result<(PathBuf, Option<(String, String, u64)>), String>,
+        )>,
+    >,
+    cloud_dl_active: bool,
 }
 
 enum StartupMsg {
@@ -362,7 +387,7 @@ impl MusicPlayerApp {
         if let Some(h) = hwnd {
             install_media_key_hook(h, cc.egui_ctx.clone());
         }
-        let load_tracks = !config.directories.is_empty();
+        let load_tracks = !config.directories.is_empty() || !config.cloud_sources.is_empty();
         let pending_startup_scan = load_tracks && config.scan_on_startup;
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
@@ -495,6 +520,20 @@ impl MusicPlayerApp {
             show_search_help: false,
             focus_search_requested: false,
             startup_frames: 0,
+            selected_cloud_idx: None,
+            show_add_cloud_modal: false,
+            cloud_draft_kind: CloudSourceKind::WebDav,
+            cloud_draft_name: String::new(),
+            cloud_draft_url: String::new(),
+            cloud_draft_user: String::new(),
+            cloud_draft_pass: String::new(),
+            cloud_draft_client_id: String::new(),
+            cloud_draft_client_secret: String::new(),
+            cloud_draft_folder_id: String::new(),
+            cloud_oauth_rx: None,
+            cloud_oauth_pending: false,
+            cloud_dl_rx: None,
+            cloud_dl_active: false,
         }
     }
 
@@ -637,11 +676,18 @@ impl MusicPlayerApp {
         self.is_scanning = true;
         self.scan_progress = (0, 0);
         let existing = self.tracks.clone();
-        scan_directories_async(self.config.directories.clone(), existing, tx);
+        scan_directories_async(
+            self.config.directories.clone(),
+            self.config.cloud_sources.clone(),
+            existing,
+            tx,
+        );
     }
 
     fn poll_scan(&mut self) {
         let mut scan_finished = false;
+        let mut notices: Vec<String> = Vec::new();
+        let mut token_updates: Vec<(String, String, u64)> = Vec::new();
         if let Some(ref rx) = self.scan_rx {
             while let Ok(msg) = rx.try_recv() {
                 match msg {
@@ -658,12 +704,34 @@ impl MusicPlayerApp {
                         self.scan_buffer.extend(batch);
                         self.scan_progress = (scanned, total);
                     }
+                    ScanMessage::CloudNotice(msg) => {
+                        notices.push(msg);
+                    }
+                    ScanMessage::CloudTokenUpdated {
+                        source_id,
+                        access_token,
+                        expires_at,
+                    } => {
+                        token_updates.push((source_id, access_token, expires_at));
+                    }
                     ScanMessage::Finished { total } => {
                         self.scan_progress = (total, total);
                         scan_finished = true;
                     }
                 }
             }
+        }
+        if !token_updates.is_empty() {
+            for (sid, tok, exp) in token_updates {
+                if let Some(src) = self.config.cloud_sources.iter_mut().find(|s| s.id == sid) {
+                    src.access_token = tok;
+                    src.token_expires_at = exp;
+                }
+            }
+            self.config.save();
+        }
+        for n in notices {
+            self.show_toast(n);
         }
 
         if scan_finished {
@@ -1328,8 +1396,73 @@ impl MusicPlayerApp {
             return;
         };
 
+        if crate::cloud::is_cloud_path(&track.path) {
+            let temp_path = crate::cloud::temp_file_for(&track.path);
+            if temp_path.exists() {
+                self.play_resolved_track(idx, &track, &temp_path, history_op);
+                return;
+            }
+            let Some(parsed) = crate::cloud::parse_cloud_path(&track.path) else {
+                self.show_toast(self.tr("toast_play_error").replace("{msg}", "invalid cloud path"));
+                return;
+            };
+            let source_id = match parsed {
+                crate::cloud::CloudPathRef::WebDav { source_id, .. }
+                | crate::cloud::CloudPathRef::GoogleDrive { source_id, .. } => source_id,
+            };
+            let Some(mut source) = self
+                .config
+                .cloud_sources
+                .iter()
+                .find(|s| s.id == source_id)
+                .cloned()
+            else {
+                self.show_toast(self.tr("cloud_source_missing"));
+                return;
+            };
+            let (tx, rx) = mpsc::channel();
+            self.cloud_dl_rx = Some(rx);
+            self.cloud_dl_active = true;
+            self.show_toast(
+                self.tr("cloud_downloading")
+                    .replace("{title}", &track.title),
+            );
+            let virtual_path = track.path.clone();
+            let old_tok = source.access_token.clone();
+            std::thread::spawn(move || {
+                let res = crate::cloud::download_cloud_track_to_temp(&mut source, &virtual_path)
+                    .map(|p| {
+                        let tok_update = if source.access_token != old_tok
+                            && !source.access_token.is_empty()
+                        {
+                            Some((
+                                source.id.clone(),
+                                source.access_token.clone(),
+                                source.token_expires_at,
+                            ))
+                        } else {
+                            None
+                        };
+                        (p, tok_update)
+                    });
+                let _ = tx.send((idx, history_op, res));
+            });
+            return;
+        }
+
+        let local_path = track.path.clone();
+        self.play_resolved_track(idx, &track, &local_path, history_op);
+    }
+
+    fn play_resolved_track(
+        &mut self,
+        idx: usize,
+        track: &Track,
+        audio_path: &Path,
+        history_op: HistoryOp,
+    ) {
         self.audio.set_replaygain_db(track.replaygain_gain_db);
-        match self.audio.play_file(&track.path) {
+        match self.audio.play_file(audio_path) {
             Ok(()) => {
                 self.playing_track_idx = Some(idx);
                 self.selected_track_idx = Some(idx);
@@ -1341,7 +1474,7 @@ impl MusicPlayerApp {
                 self.config.last_track_path = Some(track.path.clone());
                 self.config.save();
                 self.subtitles =
-                    load_subtitles_for_track(&track.path, track.embedded_lyrics.as_deref());
+                    load_subtitles_for_track(audio_path, track.embedded_lyrics.as_deref());
                 self.subtitle_offset_ms = self.config.lyrics_sync_offset_ms;
                 self.reset_active_lyric();
                 self.lyrics_rx = None;
@@ -1354,6 +1487,80 @@ impl MusicPlayerApp {
             }
             Err(e) => {
                 self.show_toast(self.tr("toast_play_error").replace("{msg}", &e));
+            }
+        }
+    }
+
+    fn poll_cloud_download(&mut self) {
+        let msg = if let Some(ref rx) = self.cloud_dl_rx {
+            rx.try_recv().ok()
+        } else {
+            None
+        };
+        if let Some((idx, history_op, res)) = msg {
+            self.cloud_dl_rx = None;
+            self.cloud_dl_active = false;
+            match res {
+                Ok((temp_path, tok_update)) => {
+                    if let Some((sid, tok, exp)) = tok_update {
+                        if let Some(src) =
+                            self.config.cloud_sources.iter_mut().find(|s| s.id == sid)
+                        {
+                            src.access_token = tok;
+                            src.token_expires_at = exp;
+                        }
+                        self.config.save();
+                    }
+                    if let Some(track) = self.tracks.get(idx).cloned() {
+                        self.play_resolved_track(idx, &track, &temp_path, history_op);
+                    }
+                }
+                Err(e) => {
+                    self.show_toast(self.tr("toast_play_error").replace("{msg}", &e));
+                }
+            }
+        }
+    }
+
+    fn poll_cloud_oauth(&mut self) {
+        let msg = if let Some(ref rx) = self.cloud_oauth_rx {
+            rx.try_recv().ok()
+        } else {
+            None
+        };
+        if let Some(res) = msg {
+            self.cloud_oauth_rx = None;
+            self.cloud_oauth_pending = false;
+            match res {
+                Ok(tokens) => {
+                    let name = if self.cloud_draft_name.trim().is_empty() {
+                        "Google Drive".to_string()
+                    } else {
+                        self.cloud_draft_name.trim().to_string()
+                    };
+                    let src = CloudSourceConfig {
+                        id: crate::cloud::generate_source_id(),
+                        name,
+                        kind: CloudSourceKind::GoogleDrive,
+                        url: String::new(),
+                        username: String::new(),
+                        password: String::new(),
+                        client_id: self.cloud_draft_client_id.trim().to_string(),
+                        client_secret: self.cloud_draft_client_secret.trim().to_string(),
+                        folder_id: self.cloud_draft_folder_id.trim().to_string(),
+                        refresh_token: tokens.refresh_token.unwrap_or_default(),
+                        access_token: tokens.access_token,
+                        token_expires_at: tokens.expires_at,
+                    };
+                    self.config.cloud_sources.push(src);
+                    self.config.save();
+                    self.show_add_cloud_modal = false;
+                    self.show_toast(self.tr("cloud_added"));
+                    self.start_rescan();
+                }
+                Err(e) => {
+                    self.show_toast(e);
+                }
             }
         }
     }
@@ -1681,6 +1888,8 @@ impl MusicPlayerApp {
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             if self.show_settings {
                 self.show_settings = false;
+            } else if self.show_add_cloud_modal {
+                self.show_add_cloud_modal = false;
             } else if self.show_new_playlist_modal {
                 self.show_new_playlist_modal = false;
                 self.pending_playlist_track = None;
@@ -4560,6 +4769,18 @@ impl MusicPlayerApp {
                 {
                     self.add_directory();
                 }
+                if ui_kit::button(ui, theme, self.tr("cloud_btn_add"), Some(Icon::Plus), ButtonVariant::Secondary, 30.0)
+                    .clicked()
+                {
+                    self.cloud_draft_name.clear();
+                    self.cloud_draft_url.clear();
+                    self.cloud_draft_user.clear();
+                    self.cloud_draft_pass.clear();
+                    self.cloud_draft_client_id.clear();
+                    self.cloud_draft_client_secret.clear();
+                    self.cloud_draft_folder_id.clear();
+                    self.show_add_cloud_modal = true;
+                }
                 if ui_kit::button(ui, theme, self.tr("btn_rescan2"), Some(Icon::Refresh), ButtonVariant::Secondary, 30.0)
                     .clicked()
                 {
@@ -4628,6 +4849,104 @@ impl MusicPlayerApp {
                         );
                         if resp.clicked() {
                             self.selected_dir_idx = Some(i);
+                            self.selected_cloud_idx = None;
+                        }
+                    }
+                }
+            });
+
+        // Cloud storage sources section
+        ui.add_space(18.0);
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.label(
+                    egui::RichText::new(self.tr("cloud_section_title"))
+                        .size(16.0)
+                        .strong()
+                        .color(theme.text_primary),
+                );
+                ui.label(
+                    egui::RichText::new(self.tr("cloud_section_sub"))
+                        .size(11.5)
+                        .color(theme.text_secondary),
+                );
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if self.selected_cloud_idx.is_some()
+                    && ui_kit::button(ui, theme, self.tr("btn_delete"), None, ButtonVariant::Destructive, 28.0)
+                        .clicked()
+                {
+                    if let Some(idx) = self.selected_cloud_idx {
+                        if idx < self.config.cloud_sources.len() {
+                            self.config.cloud_sources.remove(idx);
+                            self.selected_cloud_idx = None;
+                            self.config.save();
+                            self.start_rescan();
+                        }
+                    }
+                }
+            });
+        });
+        ui.add_space(8.0);
+        egui::Frame::NONE
+            .fill(theme.bg_elevated)
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(egui::Margin::same(8))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                if self.config.cloud_sources.is_empty() {
+                    ui.add_space(12.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            egui::RichText::new(self.tr("cloud_empty"))
+                                .size(12.5)
+                                .color(theme.text_muted),
+                        );
+                    });
+                    ui.add_space(12.0);
+                } else {
+                    for (i, src) in self.config.cloud_sources.iter().enumerate() {
+                        let selected = self.selected_cloud_idx == Some(i);
+                        let (rect, resp) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), 44.0),
+                            Sense::click(),
+                        );
+                        if selected {
+                            ui.painter()
+                                .rect_filled(rect, CornerRadius::same(7), theme.row_selected);
+                        } else if resp.hovered() {
+                            ui.painter()
+                                .rect_filled(rect, CornerRadius::same(7), theme.hover_fill);
+                        }
+                        let kind_label = match src.kind {
+                            CloudSourceKind::WebDav => "WebDAV",
+                            CloudSourceKind::GoogleDrive => "Google Drive",
+                        };
+                        ui_kit::paint_icon(
+                            ui.painter(),
+                            Pos2::new(rect.left() + 18.0, rect.center().y),
+                            15.0,
+                            Icon::Folder,
+                            if selected { theme.accent_text } else { theme.accent },
+                        );
+                        ui.painter().text(
+                            Pos2::new(rect.left() + 38.0, rect.top() + 14.0),
+                            Align2::LEFT_CENTER,
+                            format!("{} ({kind_label})", src.name),
+                            FontId::proportional(13.0),
+                            theme.text_primary,
+                        );
+                        ui.painter().text(
+                            Pos2::new(rect.left() + 38.0, rect.top() + 30.0),
+                            Align2::LEFT_CENTER,
+                            src.display_location(),
+                            FontId::proportional(11.0),
+                            theme.text_muted,
+                        );
+                        if resp.clicked() {
+                            self.selected_cloud_idx = Some(i);
+                            self.selected_dir_idx = None;
                         }
                     }
                 }
@@ -7706,6 +8025,167 @@ impl MusicPlayerApp {
         }
     }
 
+    fn draw_add_cloud_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_add_cloud_modal {
+            return;
+        }
+        let theme = self.theme;
+        egui::Window::new(self.tr("cloud_modal_title"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_min_width(380.0);
+                ui.spacing_mut().item_spacing.y = 8.0;
+
+                // Source type switch
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if ui_kit::button(
+                        ui,
+                        theme,
+                        "WebDAV",
+                        None,
+                        if self.cloud_draft_kind == CloudSourceKind::WebDav {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Secondary
+                        },
+                        28.0,
+                    )
+                    .clicked()
+                    {
+                        self.cloud_draft_kind = CloudSourceKind::WebDav;
+                    }
+                    if ui_kit::button(
+                        ui,
+                        theme,
+                        "Google Drive",
+                        None,
+                        if self.cloud_draft_kind == CloudSourceKind::GoogleDrive {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Secondary
+                        },
+                        28.0,
+                    )
+                    .clicked()
+                    {
+                        self.cloud_draft_kind = CloudSourceKind::GoogleDrive;
+                    }
+                });
+
+                let field = |ui: &mut Ui, label: &str, buf: &mut String, hint: &str, password: bool| {
+                    ui.label(egui::RichText::new(label).size(11.5).color(theme.text_secondary));
+                    egui::Frame::NONE
+                        .fill(theme.bg_input)
+                        .corner_radius(CornerRadius::same(7))
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.add(
+                                TextEdit::singleline(buf)
+                                    .frame(false)
+                                    .password(password)
+                                    .desired_width(ui.available_width())
+                                    .hint_text(hint),
+                            );
+                        });
+                };
+
+                field(ui, self.tr("cloud_field_name"), &mut self.cloud_draft_name, "My Cloud Music", false);
+
+                match self.cloud_draft_kind {
+                    CloudSourceKind::WebDav => {
+                        field(ui, "WebDAV URL", &mut self.cloud_draft_url, "https://nas.example.com/music", false);
+                        field(ui, self.tr("cloud_field_user"), &mut self.cloud_draft_user, "username", false);
+                        field(ui, self.tr("cloud_field_pass"), &mut self.cloud_draft_pass, "password", true);
+                    }
+                    CloudSourceKind::GoogleDrive => {
+                        field(ui, "Google OAuth Client ID", &mut self.cloud_draft_client_id, "xxxx.apps.googleusercontent.com", false);
+                        field(ui, "Client Secret", &mut self.cloud_draft_client_secret, "(optional)", true);
+                        field(ui, self.tr("cloud_field_folder_id"), &mut self.cloud_draft_folder_id, "root", false);
+                        ui.label(
+                            egui::RichText::new(self.tr("cloud_gdrive_hint"))
+                                .size(11.0)
+                                .color(theme.text_muted),
+                        );
+                    }
+                }
+
+                ui.add_space(4.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    match self.cloud_draft_kind {
+                        CloudSourceKind::WebDav => {
+                            if ui_kit::button(ui, theme, self.tr("btn_create"), Some(Icon::Check), ButtonVariant::Primary, 30.0)
+                                .clicked()
+                            {
+                                let url = self.cloud_draft_url.trim().to_string();
+                                if !url.starts_with("http://") && !url.starts_with("https://") {
+                                    self.show_toast(self.tr("cloud_invalid_url"));
+                                } else {
+                                    let name = if self.cloud_draft_name.trim().is_empty() {
+                                        "WebDAV".to_string()
+                                    } else {
+                                        self.cloud_draft_name.trim().to_string()
+                                    };
+                                    self.config.cloud_sources.push(CloudSourceConfig {
+                                        id: crate::cloud::generate_source_id(),
+                                        name,
+                                        kind: CloudSourceKind::WebDav,
+                                        url,
+                                        username: self.cloud_draft_user.trim().to_string(),
+                                        password: self.cloud_draft_pass.clone(),
+                                        client_id: String::new(),
+                                        client_secret: String::new(),
+                                        folder_id: String::new(),
+                                        refresh_token: String::new(),
+                                        access_token: String::new(),
+                                        token_expires_at: 0,
+                                    });
+                                    self.config.save();
+                                    self.show_add_cloud_modal = false;
+                                    self.show_toast(self.tr("cloud_added"));
+                                    self.start_rescan();
+                                }
+                            }
+                        }
+                        CloudSourceKind::GoogleDrive => {
+                            let label = if self.cloud_oauth_pending {
+                                self.tr("cloud_oauth_waiting")
+                            } else {
+                                self.tr("cloud_btn_auth")
+                            };
+                            if ui_kit::button(ui, theme, label, Some(Icon::Check), ButtonVariant::Primary, 30.0)
+                                .clicked()
+                                && !self.cloud_oauth_pending
+                            {
+                                let cid = self.cloud_draft_client_id.trim().to_string();
+                                let csec = self.cloud_draft_client_secret.trim().to_string();
+                                if cid.is_empty() {
+                                    self.show_toast(self.tr("cloud_missing_client_id"));
+                                } else {
+                                    let (tx, rx) = mpsc::channel();
+                                    self.cloud_oauth_rx = Some(rx);
+                                    self.cloud_oauth_pending = true;
+                                    std::thread::spawn(move || {
+                                        let _ = tx.send(crate::cloud::gdrive_oauth_authorize(&cid, &csec));
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    if ui_kit::button(ui, theme, self.tr("btn_cancel"), None, ButtonVariant::Secondary, 30.0)
+                        .clicked()
+                    {
+                        self.show_add_cloud_modal = false;
+                        self.cloud_oauth_pending = false;
+                        self.cloud_oauth_rx = None;
+                    }
+                });
+            });
+    }
+
     fn draw_new_playlist_modal(&mut self, ctx: &egui::Context) {
         if !self.show_new_playlist_modal {
             return;
@@ -7965,6 +8445,8 @@ impl eframe::App for MusicPlayerApp {
         self.poll_startup_library_load();
         self.audio.poll_init();
         self.poll_scan();
+        self.poll_cloud_download();
+        self.poll_cloud_oauth();
         self.poll_art_thumbs(ctx);
         self.poll_lyrics_fetch();
         self.poll_analysis(ctx);
@@ -8003,6 +8485,8 @@ impl eframe::App for MusicPlayerApp {
             || self.is_scanning
             || self.is_fetching_lyrics
             || self.library_load_rx.is_some()
+            || self.cloud_dl_active
+            || self.cloud_oauth_pending
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
@@ -8171,6 +8655,7 @@ impl eframe::App for MusicPlayerApp {
         self.draw_toast(ctx);
         self.draw_search_help_sheet(ctx);
         self.draw_new_playlist_modal(ctx);
+        self.draw_add_cloud_modal(ctx);
         self.draw_confirm_dup_playlist_modal(ctx);
         self.draw_settings_modal(ctx);
         self.draw_eq_window(ctx);
@@ -8178,6 +8663,7 @@ impl eframe::App for MusicPlayerApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.audio.stop();
+        crate::cloud::cleanup_temp_cache();
         self.finalize_listen_session();
         self.history.save_if_dirty();
         self.analysis.save_if_dirty();

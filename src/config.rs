@@ -22,9 +22,60 @@ pub enum ThemeMode {
     System,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CloudSourceKind {
+    WebDav,
+    GoogleDrive,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloudSourceConfig {
+    pub id: String,
+    pub name: String,
+    pub kind: CloudSourceKind,
+    // WebDAV
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+    // Google Drive
+    #[serde(default)]
+    pub client_id: String,
+    #[serde(default)]
+    pub client_secret: String,
+    #[serde(default)]
+    pub folder_id: String,
+    #[serde(default)]
+    pub refresh_token: String,
+    #[serde(default)]
+    pub access_token: String,
+    #[serde(default)]
+    pub token_expires_at: u64,
+}
+
+impl CloudSourceConfig {
+    pub fn display_location(&self) -> String {
+        match self.kind {
+            CloudSourceKind::WebDav => self.url.clone(),
+            CloudSourceKind::GoogleDrive => {
+                if self.folder_id.trim().is_empty() || self.folder_id.trim() == "root" {
+                    "Google Drive (Root)".to_string()
+                } else {
+                    format!("Google Drive ({})", self.folder_id.trim())
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub directories: Vec<PathBuf>,
+    #[serde(default)]
+    pub cloud_sources: Vec<CloudSourceConfig>,
     pub volume: f32,
     pub repeat_mode: RepeatMode,
     pub shuffle: bool,
@@ -115,6 +166,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             directories: Vec::new(),
+            cloud_sources: Vec::new(),
             volume: 0.85,
             repeat_mode: RepeatMode::Off,
             shuffle: false,

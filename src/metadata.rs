@@ -596,15 +596,24 @@ pub enum ScanMessage {
         scanned: usize,
         total: usize,
     },
+    /// Emitted when a cloud source encounters an error or updates OAuth tokens.
+    CloudNotice(String),
+    CloudTokenUpdated {
+        source_id: String,
+        access_token: String,
+        expires_at: u64,
+    },
     Finished { total: usize },
 }
 
-/// Parallel streaming directory scanner:
+/// Parallel streaming directory & cloud-source scanner:
 /// - Reuses unchanged cached tracks instantly
 /// - Uses multiple worker threads with `parse_cover_art(false)`
+/// - Uses HTTP Range partial downloads for cloud tracks
 /// - Streams batches of tracks to the UI immediately so songs appear right away!
 pub fn scan_directories_async(
     dirs: Vec<PathBuf>,
+    cloud_sources: Vec<crate::config::CloudSourceConfig>,
     existing_tracks: Vec<Track>,
     tx: Sender<ScanMessage>,
 ) {
@@ -632,14 +641,47 @@ pub fn scan_directories_async(
             }
         }
 
-        let total = audio_paths.len();
+        // Discover remote audio entries from configured cloud sources
+        let mut cloud_entries: Vec<(crate::config::CloudSourceConfig, crate::cloud::CloudEntry)> =
+            Vec::new();
+        for mut src in cloud_sources {
+            let res = match src.kind {
+                crate::config::CloudSourceKind::WebDav => crate::cloud::list_webdav_audio(&src),
+                crate::config::CloudSourceKind::GoogleDrive => {
+                    let old_tok = src.access_token.clone();
+                    let r = crate::cloud::list_gdrive_audio(&mut src);
+                    if src.access_token != old_tok && !src.access_token.is_empty() {
+                        let _ = tx.send(ScanMessage::CloudTokenUpdated {
+                            source_id: src.id.clone(),
+                            access_token: src.access_token.clone(),
+                            expires_at: src.token_expires_at,
+                        });
+                    }
+                    r
+                }
+            };
+            match res {
+                Ok(entries) => {
+                    for e in entries {
+                        if seen.insert(e.virtual_path.clone()) {
+                            cloud_entries.push((src.clone(), e));
+                        }
+                    }
+                }
+                Err(msg) => {
+                    let _ = tx.send(ScanMessage::CloudNotice(format!("[{}] {msg}", src.name)));
+                }
+            }
+        }
+
+        let total = audio_paths.len() + cloud_entries.len();
         let _ = tx.send(ScanMessage::Started { total });
         if total == 0 {
             let _ = tx.send(ScanMessage::Finished { total: 0 });
             return;
         }
 
-        // Split into cached (unchanged) vs paths needing fresh metadata parse
+        // Split local paths into cached (unchanged) vs paths needing fresh metadata parse
         let mut cached_hits: Vec<Track> = Vec::new();
         let mut to_parse: Vec<PathBuf> = Vec::new();
         for p in audio_paths {
@@ -656,6 +698,19 @@ pub fn scan_directories_async(
                 }
             }
             to_parse.push(p);
+        }
+
+        // Split cloud entries into cached (unchanged size) vs entries needing HTTP Range parse
+        let mut cloud_to_parse: Vec<(crate::config::CloudSourceConfig, crate::cloud::CloudEntry)> =
+            Vec::new();
+        for (src, entry) in cloud_entries {
+            if let Some(cached) = cache_map.get(&entry.virtual_path) {
+                if entry.file_size > 0 && entry.file_size == cached.file_size_bytes {
+                    cached_hits.push(cached.clone());
+                    continue;
+                }
+            }
+            cloud_to_parse.push((src, entry));
         }
 
         let scanned = Arc::new(AtomicUsize::new(0));
@@ -721,6 +776,54 @@ pub fn scan_directories_async(
             });
         }
 
+        // Parse cloud tracks via HTTP Range (bounded parallelism to be gentle on servers)
+        if !cloud_to_parse.is_empty() {
+            let queue = Arc::new(Mutex::new(cloud_to_parse.into_iter()));
+            std::thread::scope(|s| {
+                for _ in 0..4 {
+                    let q = Arc::clone(&queue);
+                    let sc = Arc::clone(&scanned);
+                    let tx_w = tx.clone();
+                    s.spawn(move || {
+                        let mut batch: Vec<Track> = Vec::with_capacity(16);
+                        loop {
+                            let next = {
+                                let mut guard = q.lock().unwrap();
+                                guard.next()
+                            };
+                            let Some((src, entry)) = next else {
+                                break;
+                            };
+                            let track = crate::cloud::parse_cloud_track_metadata(&src, &entry);
+                            batch.push(track);
+                            let done = sc.fetch_add(1, Ordering::Relaxed) + 1;
+                            if batch.len() >= 10 {
+                                let out = std::mem::take(&mut batch);
+                                if tx_w
+                                    .send(ScanMessage::Batch {
+                                        tracks: out,
+                                        scanned: done,
+                                        total,
+                                    })
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                        if !batch.is_empty() {
+                            let done = sc.load(Ordering::Relaxed);
+                            let _ = tx_w.send(ScanMessage::Batch {
+                                tracks: batch,
+                                scanned: done,
+                                total,
+                            });
+                        }
+                    });
+                }
+            });
+        }
+
         let _ = tx.send(ScanMessage::Finished { total });
     });
 }
@@ -748,6 +851,13 @@ fn art_cache_file(path: &Path, size: u32) -> PathBuf {
 /// `target_size == 0` returns the original resolution (for the expanded view).
 /// Results are cached on disk so repeat loads skip re-parsing the audio file.
 pub fn load_album_art_rgba(path: &Path, target_size: u32) -> Option<(usize, usize, Vec<u8>)> {
+    if crate::cloud::is_cloud_path(path) {
+        let temp = crate::cloud::temp_file_for(path);
+        if !temp.exists() {
+            return None;
+        }
+        return load_album_art_rgba(&temp, target_size);
+    }
     let cache_file = art_cache_file(path, target_size);
     if let Ok(bytes) = std::fs::read(&cache_file) {
         if let Ok(img) = image::load_from_memory(&bytes) {

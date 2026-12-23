@@ -1,0 +1,1035 @@
+use crate::config::{CloudSourceConfig, CloudSourceKind};
+use crate::metadata::{is_supported_audio_file, Track};
+use lofty::config::ParseOptions;
+use lofty::file::{AudioFile, TaggedFileExt};
+use lofty::probe::Probe;
+use lofty::tag::{Accessor, ItemKey};
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
+use std::io::{Cursor, Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const HEADER_RANGE_BYTES: u64 = 256 * 1024; // 256 KB
+const TAIL_RANGE_BYTES: u64 = 64 * 1024; // 64 KB
+const WEBDAV_PREFIX: &str = "webdav://";
+const GDRIVE_PREFIX: &str = "gdrive://";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloudPathRef {
+    WebDav {
+        source_id: String,
+        url_path: String,
+    },
+    GoogleDrive {
+        source_id: String,
+        file_id: String,
+        filename: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct CloudEntry {
+    pub virtual_path: PathBuf,
+    pub filename: String,
+    pub file_size: u64,
+    pub modified_secs: u64,
+    /// Full download URL for WebDAV; Drive file ID for Google Drive.
+    pub remote_locator: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct GDriveTokens {
+    pub access_token: String,
+    pub refresh_token: Option<String>,
+    pub expires_at: u64,
+}
+
+pub fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn generate_source_id() -> String {
+    let mut h = DefaultHasher::new();
+    SystemTime::now().hash(&mut h);
+    std::process::id().hash(&mut h);
+    format!("{:012x}", h.finish() & 0xffff_ffff_ffff)
+}
+
+pub fn is_cloud_path(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    s.starts_with(WEBDAV_PREFIX) || s.starts_with(GDRIVE_PREFIX)
+}
+
+pub fn make_webdav_path(source_id: &str, url: &str) -> PathBuf {
+    PathBuf::from(format!("{WEBDAV_PREFIX}{source_id}/{url}"))
+}
+
+pub fn make_gdrive_path(source_id: &str, file_id: &str, filename: &str) -> PathBuf {
+    PathBuf::from(format!("{GDRIVE_PREFIX}{source_id}/{file_id}/{filename}"))
+}
+
+pub fn parse_cloud_path(path: &Path) -> Option<CloudPathRef> {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(WEBDAV_PREFIX) {
+        let (source_id, url_path) = rest.split_once('/')?;
+        return Some(CloudPathRef::WebDav {
+            source_id: source_id.to_string(),
+            url_path: url_path.to_string(),
+        });
+    }
+    if let Some(rest) = s.strip_prefix(GDRIVE_PREFIX) {
+        let (source_id, rem) = rest.split_once('/')?;
+        let (file_id, filename) = rem.split_once('/')?;
+        return Some(CloudPathRef::GoogleDrive {
+            source_id: source_id.to_string(),
+            file_id: file_id.to_string(),
+            filename: filename.to_string(),
+        });
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Temp playback cache (wiped on startup and app exit)
+// ---------------------------------------------------------------------------
+
+pub fn cloud_temp_dir() -> PathBuf {
+    std::env::temp_dir().join("rustmusic_cloud_cache")
+}
+
+pub fn temp_file_for(virtual_path: &Path) -> PathBuf {
+    let mut h = DefaultHasher::new();
+    virtual_path.to_string_lossy().hash(&mut h);
+    let ext = virtual_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s.len() <= 8)
+        .unwrap_or_else(|| "bin".to_string());
+    cloud_temp_dir().join(format!("{:016x}.{ext}", h.finish()))
+}
+
+pub fn cleanup_temp_cache() {
+    let dir = cloud_temp_dir();
+    if dir.exists() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Minimal RFC 4648 Base64 encoder & URL helpers (no extra crates needed)
+// ---------------------------------------------------------------------------
+
+pub fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+pub fn url_encode_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+pub fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn webdav_auth_header(source: &CloudSourceConfig) -> Option<String> {
+    if source.username.is_empty() && source.password.is_empty() {
+        None
+    } else {
+        let creds = format!("{}:{}", source.username, source.password);
+        Some(format!("Basic {}", base64_encode(creds.as_bytes())))
+    }
+}
+
+fn origin_of_url(url: &str) -> String {
+    if let Some(scheme_end) = url.find("://") {
+        let after_scheme = &url[scheme_end + 3..];
+        let path_start = after_scheme.find('/').unwrap_or(after_scheme.len());
+        url[..scheme_end + 3 + path_start].to_string()
+    } else {
+        url.to_string()
+    }
+}
+
+fn resolve_href(base_url: &str, href: &str) -> String {
+    let h = href.trim();
+    if h.starts_with("http://") || h.starts_with("https://") {
+        h.to_string()
+    } else if h.starts_with('/') {
+        format!("{}{h}", origin_of_url(base_url))
+    } else {
+        let base = base_url.trim_end_matches('/');
+        format!("{base}/{h}")
+    }
+}
+
+fn normalize_url_for_dedup(url: &str) -> String {
+    url.trim_end_matches('/').to_string()
+}
+
+fn agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .timeout_read(Duration::from_secs(30))
+        .build()
+}
+
+// ---------------------------------------------------------------------------
+// WebDAV XML PROPFIND parser (namespace-agnostic)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct DavItem {
+    href: String,
+    is_collection: bool,
+    size: u64,
+}
+
+fn xml_unescape_basic(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
+/// Extract inner text of the first tag matching local name `local` (ignoring XML prefix).
+fn find_xml_tag_value(xml: &str, local: &str) -> Option<String> {
+    let lower = xml.to_ascii_lowercase();
+    let local_l = local.to_ascii_lowercase();
+    let mut pos = 0;
+    while let Some(lt) = lower[pos..].find('<') {
+        let tag_start = pos + lt;
+        let rest = &lower[tag_start + 1..];
+        if rest.starts_with('/') || rest.starts_with('!') || rest.starts_with('?') {
+            pos = tag_start + 1;
+            continue;
+        }
+        let Some(gt_rel) = rest.find('>') else {
+            break;
+        };
+        let header = &rest[..gt_rel];
+        let is_self_closing = header.trim_end().ends_with('/');
+        let name_token = header
+            .split(|c: char| c.is_whitespace() || c == '/')
+            .next()
+            .unwrap_or("");
+        let tag_local = name_token.rsplit(':').next().unwrap_or(name_token);
+        if tag_local == local_l {
+            if is_self_closing {
+                return Some(String::new());
+            }
+            let content_start = tag_start + 1 + gt_rel + 1;
+            // Find matching closing tag
+            let close_needle = format!("</");
+            let mut cpos = content_start;
+            while let Some(clt) = lower[cpos..].find(&close_needle) {
+                let c_start = cpos + clt;
+                let crest = &lower[c_start + 2..];
+                let Some(cgt) = crest.find('>') else {
+                    break;
+                };
+                let cname = crest[..cgt].trim();
+                let clocal = cname.rsplit(':').next().unwrap_or(cname);
+                if clocal == local_l {
+                    return Some(xml[content_start..c_start].to_string());
+                }
+                cpos = c_start + 2 + cgt + 1;
+            }
+            return None;
+        }
+        pos = tag_start + 1;
+    }
+    None
+}
+
+fn split_xml_responses(xml: &str) -> Vec<&str> {
+    let lower = xml.to_ascii_lowercase();
+    let mut items = Vec::new();
+    let mut pos = 0;
+    while let Some(lt) = lower[pos..].find('<') {
+        let tag_start = pos + lt;
+        let rest = &lower[tag_start + 1..];
+        let Some(gt_rel) = rest.find('>') else {
+            break;
+        };
+        let header = &rest[..gt_rel];
+        let name_token = header
+            .split(|c: char| c.is_whitespace() || c == '/')
+            .next()
+            .unwrap_or("");
+        let local = name_token.rsplit(':').next().unwrap_or(name_token);
+        if local == "response" && !rest.starts_with('/') {
+            let content_start = tag_start + 1 + gt_rel + 1;
+            // Find closing </...:response>
+            let mut cpos = content_start;
+            let mut found_end = None;
+            while let Some(clt) = lower[cpos..].find("</") {
+                let c_start = cpos + clt;
+                let crest = &lower[c_start + 2..];
+                let Some(cgt) = crest.find('>') else {
+                    break;
+                };
+                let cname = crest[..cgt].trim();
+                let clocal = cname.rsplit(':').next().unwrap_or(cname);
+                if clocal == "response" {
+                    found_end = Some((c_start, c_start + 2 + cgt + 1));
+                    break;
+                }
+                cpos = c_start + 2 + cgt + 1;
+            }
+            if let Some((end, next_pos)) = found_end {
+                items.push(&xml[content_start..end]);
+                pos = next_pos;
+                continue;
+            }
+        }
+        pos = tag_start + 1;
+    }
+    items
+}
+
+fn parse_propfind_xml(xml: &str) -> Vec<DavItem> {
+    let mut out = Vec::new();
+    for block in split_xml_responses(xml) {
+        let Some(href_raw) = find_xml_tag_value(block, "href") else {
+            continue;
+        };
+        let href = xml_unescape_basic(href_raw.trim());
+        let is_collection = find_xml_tag_value(block, "resourcetype")
+            .map(|rt| find_xml_tag_value(&rt, "collection").is_some())
+            .unwrap_or(false)
+            || href.ends_with('/');
+        let size = find_xml_tag_value(block, "getcontentlength")
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        out.push(DavItem {
+            href,
+            is_collection,
+            size,
+        });
+    }
+    out
+}
+
+pub fn list_webdav_audio(source: &CloudSourceConfig) -> Result<Vec<CloudEntry>, String> {
+    let root_url = source.url.trim().trim_end_matches('/').to_string();
+    if !root_url.starts_with("http://") && !root_url.starts_with("https://") {
+        return Err("WebDAV URL은 http:// 또는 https://로 시작해야 합니다.".to_string());
+    }
+    let auth = webdav_auth_header(source);
+    let client = agent();
+
+    let mut queue = VecDeque::new();
+    let mut visited = HashSet::new();
+    let mut files = Vec::new();
+    queue.push_back(format!("{root_url}/"));
+    visited.insert(normalize_url_for_dedup(&root_url));
+
+    let body = r#"<?xml version="1.0" encoding="utf-8" ?>
+<D:propfind xmlns:D="DAV:">
+  <D:prop>
+    <D:resourcetype/>
+    <D:getcontentlength/>
+  </D:prop>
+</D:propfind>"#;
+
+    while let Some(dir_url) = queue.pop_front() {
+        let mut req = client
+            .request("PROPFIND", &dir_url)
+            .set("Depth", "1")
+            .set("Content-Type", "application/xml; charset=utf-8");
+        if let Some(ref a) = auth {
+            req = req.set("Authorization", a);
+        }
+        let resp = req
+            .send_string(body)
+            .map_err(|e| format!("WebDAV 연결 실패 ({dir_url}): {e}"))?;
+        let xml = resp
+            .into_string()
+            .map_err(|e| format!("WebDAV 응답 읽기 실패: {e}"))?;
+
+        let cur_norm = normalize_url_for_dedup(&dir_url);
+        for item in parse_propfind_xml(&xml) {
+            let full_url = resolve_href(&dir_url, &item.href);
+            let norm = normalize_url_for_dedup(&full_url);
+            if norm == cur_norm {
+                continue;
+            }
+            if item.is_collection {
+                if visited.insert(norm) {
+                    let next_dir = if full_url.ends_with('/') {
+                        full_url
+                    } else {
+                        format!("{full_url}/")
+                    };
+                    queue.push_back(next_dir);
+                }
+            } else {
+                let raw_name = full_url.rsplit('/').next().unwrap_or("");
+                let filename = percent_decode(raw_name);
+                if is_supported_audio_file(Path::new(&filename)) {
+                    files.push(CloudEntry {
+                        virtual_path: make_webdav_path(&source.id, &full_url),
+                        filename,
+                        file_size: item.size,
+                        modified_secs: 0,
+                        remote_locator: full_url,
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(files)
+}
+
+// ---------------------------------------------------------------------------
+// Google Drive OAuth 2.0 + REST API v3
+// ---------------------------------------------------------------------------
+
+fn open_url_in_browser(url: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
+/// Runs a loopback OAuth 2.0 authorization code flow for Google Drive (read-only scope).
+pub fn gdrive_oauth_authorize(
+    client_id: &str,
+    client_secret: &str,
+) -> Result<GDriveTokens, String> {
+    let cid = client_id.trim();
+    if cid.is_empty() {
+        return Err("Google Client ID를 입력하세요.".to_string());
+    }
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("로컬 콜백 서버 생성 실패: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("포트 확인 실패: {e}"))?
+        .port();
+    let redirect_uri = format!("http://127.0.0.1:{port}/callback");
+    let scope = "https://www.googleapis.com/auth/drive.readonly";
+    let auth_url = format!(
+        "https://accounts.google.com/o/oauth2/v2/auth?client_id={}&redirect_uri={}&response_type=code&scope={}&access_type=offline&prompt=consent",
+        url_encode_component(cid),
+        url_encode_component(&redirect_uri),
+        url_encode_component(scope),
+    );
+
+    open_url_in_browser(&auth_url);
+
+    // Wait up to 180 seconds for the browser redirect.
+    listener
+        .set_nonblocking(false)
+        .map_err(|e| format!("리스너 설정 실패: {e}"))?;
+    let (mut stream, _) = listener
+        .accept()
+        .map_err(|e| format!("OAuth 콜백 수신 실패: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let mut buf = [0u8; 4096];
+    let n = stream
+        .read(&mut buf)
+        .map_err(|e| format!("OAuth 콜백 읽기 실패: {e}"))?;
+    let req_str = String::from_utf8_lossy(&buf[..n]);
+    let first_line = req_str.lines().next().unwrap_or("");
+    let path_and_query = first_line.split_whitespace().nth(1).unwrap_or("");
+    let query = path_and_query.split_once('?').map(|x| x.1).unwrap_or("");
+    let mut code = None;
+    let mut err = None;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "code" {
+                code = Some(percent_decode(v));
+            } else if k == "error" {
+                err = Some(percent_decode(v));
+            }
+        }
+    }
+
+    let ok_html = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<html><body style='font-family:sans-serif;text-align:center;padding:40px'><h2>Rust Music 인증 완료</h2><p>이 창을 닫고 앱으로 돌아가세요.</p></body></html>";
+    let fail_html = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<html><body style='font-family:sans-serif;text-align:center;padding:40px'><h2>인증이 취소되었거나 실패했습니다.</h2></body></html>";
+
+    let Some(auth_code) = code else {
+        let _ = stream.write_all(fail_html.as_bytes());
+        return Err(format!(
+            "Google OAuth 실패: {}",
+            err.unwrap_or_else(|| "authorization code 없음".to_string())
+        ));
+    };
+    let _ = stream.write_all(ok_html.as_bytes());
+
+    let mut form: Vec<(&str, &str)> = vec![
+        ("code", &auth_code),
+        ("client_id", cid),
+        ("redirect_uri", &redirect_uri),
+        ("grant_type", "authorization_code"),
+    ];
+    let csec = client_secret.trim();
+    if !csec.is_empty() {
+        form.push(("client_secret", csec));
+    }
+
+    let resp = agent()
+        .post("https://oauth2.googleapis.com/token")
+        .send_form(&form)
+        .map_err(|e| format!("토큰 교환 실패: {e}"))?;
+    let val: serde_json::Value = resp
+        .into_json()
+        .map_err(|e| format!("토큰 응답 파싱 실패: {e}"))?;
+    let access_token = val
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "응답에 access_token이 없습니다.".to_string())?
+        .to_string();
+    let refresh_token = val
+        .get("refresh_token")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let expires_in = val
+        .get("expires_in")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(3600);
+
+    Ok(GDriveTokens {
+        access_token,
+        refresh_token,
+        expires_at: now_unix_secs() + expires_in.saturating_sub(60),
+    })
+}
+
+pub fn ensure_gdrive_access_token(source: &mut CloudSourceConfig) -> Result<String, String> {
+    let now = now_unix_secs();
+    if !source.access_token.is_empty() && source.token_expires_at > now + 30 {
+        return Ok(source.access_token.clone());
+    }
+    if source.refresh_token.trim().is_empty() {
+        return Err("Google Drive 재인증이 필요합니다.".to_string());
+    }
+    let mut form: Vec<(&str, &str)> = vec![
+        ("refresh_token", source.refresh_token.trim()),
+        ("client_id", source.client_id.trim()),
+        ("grant_type", "refresh_token"),
+    ];
+    let csec = source.client_secret.trim();
+    if !csec.is_empty() {
+        form.push(("client_secret", csec));
+    }
+    let resp = agent()
+        .post("https://oauth2.googleapis.com/token")
+        .send_form(&form)
+        .map_err(|e| format!("Google 토큰 갱신 실패: {e}"))?;
+    let val: serde_json::Value = resp
+        .into_json()
+        .map_err(|e| format!("토큰 갱신 응답 파싱 실패: {e}"))?;
+    let access_token = val
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "갱신 응답에 access_token이 없습니다.".to_string())?
+        .to_string();
+    let expires_in = val
+        .get("expires_in")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(3600);
+    source.access_token = access_token.clone();
+    source.token_expires_at = now + expires_in.saturating_sub(60);
+    Ok(access_token)
+}
+
+pub fn list_gdrive_audio(source: &mut CloudSourceConfig) -> Result<Vec<CloudEntry>, String> {
+    let token = ensure_gdrive_access_token(source)?;
+    let client = agent();
+
+    let root_folder = if source.folder_id.trim().is_empty() {
+        "root".to_string()
+    } else {
+        source.folder_id.trim().to_string()
+    };
+
+    let mut queue = VecDeque::new();
+    let mut visited = HashSet::new();
+    let mut files = Vec::new();
+    queue.push_back(root_folder.clone());
+    visited.insert(root_folder);
+
+    while let Some(folder_id) = queue.pop_front() {
+        let mut page_token: Option<String> = None;
+        loop {
+            let q = format!("'{}' in parents and trashed = false", folder_id.replace('\'', "\\'"));
+            let mut req = client
+                .get("https://www.googleapis.com/drive/v3/files")
+                .set("Authorization", &format!("Bearer {token}"))
+                .query("q", &q)
+                .query("pageSize", "1000")
+                .query(
+                    "fields",
+                    "nextPageToken,files(id,name,mimeType,size)",
+                )
+                .query("supportsAllDrives", "true")
+                .query("includeItemsFromAllDrives", "true");
+            if let Some(ref pt) = page_token {
+                req = req.query("pageToken", pt);
+            }
+            let resp = req
+                .call()
+                .map_err(|e| format!("Google Drive 목록 조회 실패: {e}"))?;
+            let val: serde_json::Value = resp
+                .into_json()
+                .map_err(|e| format!("Google Drive 응답 파싱 실패: {e}"))?;
+
+            if let Some(arr) = val.get("files").and_then(|v| v.as_array()) {
+                for f in arr {
+                    let Some(id) = f.get("id").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    let name = f.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    let mime = f.get("mimeType").and_then(|v| v.as_str()).unwrap_or("");
+                    if mime == "application/vnd.google-apps.folder" {
+                        if visited.insert(id.to_string()) {
+                            queue.push_back(id.to_string());
+                        }
+                        continue;
+                    }
+                    if is_supported_audio_file(Path::new(name)) || mime.starts_with("audio/") {
+                        let size = f
+                            .get("size")
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .unwrap_or(0);
+                        files.push(CloudEntry {
+                            virtual_path: make_gdrive_path(&source.id, id, name),
+                            filename: name.to_string(),
+                            file_size: size,
+                            modified_secs: 0,
+                            remote_locator: id.to_string(),
+                        });
+                    }
+                }
+            }
+
+            page_token = val
+                .get("nextPageToken")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            if page_token.is_none() {
+                break;
+            }
+        }
+    }
+
+    Ok(files)
+}
+
+// ---------------------------------------------------------------------------
+// HTTP Range download & partial metadata parsing
+// ---------------------------------------------------------------------------
+
+fn fetch_range_bytes(
+    client: &ureq::Agent,
+    url: &str,
+    auth_header: Option<&str>,
+    start: u64,
+    end_inclusive: u64,
+) -> Option<Vec<u8>> {
+    let mut req = client
+        .get(url)
+        .set("Range", &format!("bytes={start}-{end_inclusive}"));
+    if let Some(a) = auth_header {
+        req = req.set("Authorization", a);
+    }
+    let resp = req.call().ok()?;
+    let status = resp.status();
+    if status != 206 && status != 200 {
+        return None;
+    }
+    let max_len = (end_inclusive.saturating_sub(start) + 1) as usize;
+    let mut out = Vec::with_capacity(max_len.min(512 * 1024));
+    let _ = resp.into_reader().take(max_len as u64).read_to_end(&mut out);
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+pub fn filename_to_artist_title(filename: &str) -> (String, String) {
+    let stem = Path::new(filename)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(filename)
+        .trim();
+    if let Some((artist, title)) = stem.split_once(" - ") {
+        let a = artist.trim();
+        let t = title.trim();
+        if !a.is_empty() && !t.is_empty() {
+            return (a.to_string(), t.to_string());
+        }
+    }
+    (String::new(), stem.to_string())
+}
+
+fn format_from_filename(filename: &str) -> String {
+    Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_uppercase())
+        .unwrap_or_else(|| "AUDIO".to_string())
+}
+
+fn try_parse_partial_tags(bytes: &[u8], file_ext: Option<&str>) -> Option<lofty::file::TaggedFile> {
+    let cursor = Cursor::new(bytes);
+    let mut probe = Probe::new(cursor);
+    if let Some(ext) = file_ext {
+        if let Some(ft) = lofty::file::FileType::from_ext(ext) {
+            probe = probe.set_file_type(ft);
+        } else {
+            probe = probe.guess_file_type().ok()?;
+        }
+    } else {
+        probe = probe.guess_file_type().ok()?;
+    }
+    probe
+        .options(ParseOptions::new().read_cover_art(false))
+        .read()
+        .ok()
+}
+
+pub fn parse_cloud_track_metadata(
+    source: &CloudSourceConfig,
+    entry: &CloudEntry,
+) -> Track {
+    let (url, auth) = match source.kind {
+        CloudSourceKind::WebDav => (entry.remote_locator.clone(), webdav_auth_header(source)),
+        CloudSourceKind::GoogleDrive => (
+            format!(
+                "https://www.googleapis.com/drive/v3/files/{}?alt=media",
+                entry.remote_locator
+            ),
+            if source.access_token.is_empty() {
+                None
+            } else {
+                Some(format!("Bearer {}", source.access_token))
+            },
+        ),
+    };
+
+    let (fallback_artist, fallback_title) = filename_to_artist_title(&entry.filename);
+    let format = format_from_filename(&entry.filename);
+    let ext = Path::new(&entry.filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+
+    let mut track = Track {
+        path: entry.virtual_path.clone(),
+        format,
+        file_size_bytes: entry.file_size,
+        modified_secs: entry.modified_secs,
+        title: fallback_title,
+        artist: fallback_artist,
+        album: source.name.clone(),
+        album_artist: String::new(),
+        genre: String::new(),
+        year: None,
+        track_number: None,
+        disc_number: None,
+        composer: String::new(),
+        comment: String::new(),
+        embedded_lyrics: None,
+        has_sidecar_subtitle: false,
+        replaygain_gain_db: None,
+        duration_secs: 0.0,
+        bitrate_kbps: None,
+        sample_rate_hz: None,
+        bit_depth: None,
+        channels: None,
+        all_tags: Vec::new(),
+        searchable_lyrics: String::new(),
+        search_blob: String::new(),
+    };
+
+    let client = agent();
+    let head_end = if entry.file_size > 0 {
+        entry.file_size.saturating_sub(1).min(HEADER_RANGE_BYTES - 1)
+    } else {
+        HEADER_RANGE_BYTES - 1
+    };
+
+    let mut parsed = fetch_range_bytes(&client, &url, auth.as_deref(), 0, head_end)
+        .and_then(|bytes| try_parse_partial_tags(&bytes, ext.as_deref()));
+
+    // Some files keep ID3v1/APEv2 tags at the tail; try reading tail if head had no tag.
+    if parsed.as_ref().and_then(|p| p.primary_tag()).is_none()
+        && entry.file_size > HEADER_RANGE_BYTES + TAIL_RANGE_BYTES
+    {
+        let start = entry.file_size - TAIL_RANGE_BYTES;
+        if let Some(tail) = fetch_range_bytes(
+            &client,
+            &url,
+            auth.as_deref(),
+            start,
+            entry.file_size - 1,
+        ) {
+            if let Some(p) = try_parse_partial_tags(&tail, ext.as_deref()) {
+                parsed = Some(p);
+            }
+        }
+    }
+
+    if let Some(tagged) = parsed {
+        let props = tagged.properties();
+        track.duration_secs = props.duration().as_secs_f64();
+        track.bitrate_kbps = props.audio_bitrate();
+        track.sample_rate_hz = props.sample_rate();
+        track.bit_depth = props.bit_depth();
+        track.channels = props.channels();
+
+        if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
+            if let Some(v) = tag.title() {
+                if !v.trim().is_empty() {
+                    track.title = v.trim().to_string();
+                }
+            }
+            if let Some(v) = tag.artist() {
+                if !v.trim().is_empty() {
+                    track.artist = v.trim().to_string();
+                }
+            }
+            if let Some(v) = tag.album() {
+                if !v.trim().is_empty() {
+                    track.album = v.trim().to_string();
+                }
+            }
+            if let Some(v) = tag.get_string(&ItemKey::AlbumArtist) {
+                if !v.trim().is_empty() {
+                    track.album_artist = v.trim().to_string();
+                }
+            }
+            if let Some(v) = tag.genre() {
+                track.genre = v.trim().to_string();
+            }
+            track.year = tag.year();
+            track.track_number = tag.track();
+            track.disc_number = tag.disk();
+            if let Some(v) = tag.get_string(&ItemKey::Composer) {
+                track.composer = v.trim().to_string();
+            }
+            if let Some(v) = tag.comment() {
+                track.comment = v.trim().to_string();
+            }
+            if let Some(v) = tag.get_string(&ItemKey::Lyrics) {
+                let s = v.trim();
+                if !s.is_empty() {
+                    track.embedded_lyrics = Some(s.to_string());
+                    track.searchable_lyrics = s.to_lowercase();
+                }
+            }
+            for item in tag.items() {
+                if let Some(val) = item.value().text() {
+                    track
+                        .all_tags
+                        .push((format!("{:?}", item.key()), val.to_string()));
+                }
+            }
+        }
+    }
+
+    // Approximate duration from file size when partial parse couldn't get it.
+    if track.duration_secs <= 0.0 {
+        if let (Some(kbps), size) = (track.bitrate_kbps, track.file_size_bytes) {
+            if kbps > 0 && size > 0 {
+                track.duration_secs = (size as f64 * 8.0) / (kbps as f64 * 1000.0);
+            }
+        }
+    }
+
+    track.rebuild_search_blob();
+    track
+}
+
+/// Download a cloud track fully to the temp cache file (streaming, atomic rename).
+pub fn download_cloud_track_to_temp(
+    source: &mut CloudSourceConfig,
+    virtual_path: &Path,
+) -> Result<PathBuf, String> {
+    let parsed = parse_cloud_path(virtual_path)
+        .ok_or_else(|| "클라우드 경로 형식이 올바르지 않습니다.".to_string())?;
+    let (url, auth) = match (source.kind, parsed) {
+        (CloudSourceKind::WebDav, CloudPathRef::WebDav { url_path, .. }) => {
+            (url_path, webdav_auth_header(source))
+        }
+        (CloudSourceKind::GoogleDrive, CloudPathRef::GoogleDrive { file_id, .. }) => {
+            let token = ensure_gdrive_access_token(source)?;
+            (
+                format!("https://www.googleapis.com/drive/v3/files/{file_id}?alt=media"),
+                Some(format!("Bearer {token}")),
+            )
+        }
+        _ => return Err("클라우드 소스 유형이 일치하지 않습니다.".to_string()),
+    };
+
+    let dest = temp_file_for(virtual_path);
+    if let Some(parent) = dest.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = dest.with_extension("part");
+
+    let mut req = agent().get(&url);
+    if let Some(ref a) = auth {
+        req = req.set("Authorization", a);
+    }
+    let resp = req
+        .call()
+        .map_err(|e| format!("다운로드 실패: {e}"))?;
+    let mut reader = resp.into_reader();
+    let mut file = std::fs::File::create(&tmp)
+        .map_err(|e| format!("임시 파일 생성 실패: {e}"))?;
+    std::io::copy(&mut reader, &mut file)
+        .map_err(|e| format!("다운로드 쓰기 실패: {e}"))?;
+    file.flush()
+        .map_err(|e| format!("임시 파일 flush 실패: {e}"))?;
+    drop(file);
+    std::fs::rename(&tmp, &dest)
+        .map_err(|e| format!("임시 파일 이동 실패: {e}"))?;
+    Ok(dest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_encodes_rfc4648() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"user:pass"), "dXNlcjpwYXNz");
+    }
+
+    #[test]
+    fn cloud_uri_roundtrip() {
+        let wd = make_webdav_path("abc123", "https://nas.local/music/song.flac");
+        assert!(is_cloud_path(&wd));
+        assert_eq!(
+            parse_cloud_path(&wd),
+            Some(CloudPathRef::WebDav {
+                source_id: "abc123".into(),
+                url_path: "https://nas.local/music/song.flac".into(),
+            })
+        );
+
+        let gd = make_gdrive_path("drv1", "1a2b3c", "Track.mp3");
+        assert!(is_cloud_path(&gd));
+        assert_eq!(
+            parse_cloud_path(&gd),
+            Some(CloudPathRef::GoogleDrive {
+                source_id: "drv1".into(),
+                file_id: "1a2b3c".into(),
+                filename: "Track.mp3".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn parses_webdav_propfind_xml() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:">
+  <D:response>
+    <D:href>/music/</D:href>
+    <D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat>
+  </D:response>
+  <d:response>
+    <d:href>/music/IU%20-%20Lilac.flac</d:href>
+    <d:propstat><d:prop><d:resourcetype/><d:getcontentlength>34567890</d:getcontentlength></d:prop></d:propstat>
+  </d:response>
+</D:multistatus>"#;
+        let items = parse_propfind_xml(xml);
+        assert_eq!(items.len(), 2);
+        assert!(items[0].is_collection);
+        assert!(!items[1].is_collection);
+        assert_eq!(items[1].size, 34567890);
+        assert_eq!(percent_decode("IU%20-%20Lilac.flac"), "IU - Lilac.flac");
+    }
+
+    #[test]
+    fn filename_fallback_splits_artist_title() {
+        assert_eq!(
+            filename_to_artist_title("IU - Lilac.flac"),
+            ("IU".into(), "Lilac".into())
+        );
+        assert_eq!(
+            filename_to_artist_title("SoloTrack.mp3"),
+            ("".into(), "SoloTrack".into())
+        );
+    }
+}

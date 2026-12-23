@@ -3,6 +3,7 @@
 mod app;
 mod apple_ui;
 mod audio;
+mod cloud;
 mod config;
 mod i18n;
 mod metadata;
@@ -510,6 +511,7 @@ fn load_window_icon() -> Option<Arc<egui::IconData>> {
 
 fn main() -> eframe::Result<()> {
     migrate_legacy_data();
+    cloud::cleanup_temp_cache();
     PROC_START.set(Instant::now()).ok();
     if let Some(d) = loader_elapsed() {
         slog(&format!("main entry (process creation -> main: {d:?})"));
