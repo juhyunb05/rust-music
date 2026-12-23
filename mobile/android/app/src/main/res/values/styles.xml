@@ -1,0 +1,7 @@
+<resources>
+    <style name="Theme.RustMusic" parent="Theme.AppCompat.DayNight.NoActionBar">
+        <item name="android:windowBackground">#FF111115</item>
+        <item name="android:statusBarColor">#FF111115</item>
+        <item name="android:navigationBarColor">#FF111115</item>
+    </style>
+</resources>

@@ -594,20 +594,7 @@ pub fn list_webdav_audio(source: &CloudSourceConfig) -> Result<Vec<CloudEntry>, 
 // ---------------------------------------------------------------------------
 
 fn open_url_in_browser(url: &str) {
-    #[cfg(target_os = "macos")]
-    {
-        let _ = std::process::Command::new("open").arg(url).spawn();
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .spawn();
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
-    }
+    crate::platform::open_url(url);
 }
 
 /// Runs a loopback OAuth 2.0 authorization code flow for Google Drive (read-only scope).

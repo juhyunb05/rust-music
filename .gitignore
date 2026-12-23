@@ -1,1 +1,9 @@
 /target
+/mobile/android/.gradle
+/mobile/android/build
+/mobile/android/app/build
+/mobile/android/app/src/main/jniLibs
+/mobile/android/local.properties
+/mobile/ios/libs
+/mobile/ios/build
+/mobile/ios/RustMusic.xcodeproj/xcuserdata

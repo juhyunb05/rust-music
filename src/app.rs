@@ -215,8 +215,36 @@ enum SettingsTab {
     About,
 }
 
+const MOBILE_BREAKPOINT: f32 = 640.0;
+const COMPACT_BREAKPOINT: f32 = 960.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LayoutMode {
+    Mobile,
+    Compact,
+    Desktop,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MobileExpandedTab {
+    Player,
+    Lyrics,
+}
+
+fn layout_mode_for_width(width: f32) -> LayoutMode {
+    if width < MOBILE_BREAKPOINT {
+        LayoutMode::Mobile
+    } else if width < COMPACT_BREAKPOINT {
+        LayoutMode::Compact
+    } else {
+        LayoutMode::Desktop
+    }
+}
+
 pub struct MusicPlayerApp {
+    #[allow(dead_code)]
     hwnd: Option<isize>,
+    #[allow(dead_code)]
     macos_ns_view: Option<usize>,
     config: AppConfig,
     audio: AudioEngine,
@@ -349,6 +377,11 @@ pub struct MusicPlayerApp {
     cloud_dl_active: bool,
     meta_hydrate_rx: Option<Receiver<Track>>,
     scan_last_checkpoint: usize,
+
+    // Responsive / mobile layout state
+    mobile_drawer_open: bool,
+    mobile_lyrics_open: bool,
+    mobile_expanded_tab: MobileExpandedTab,
 }
 
 enum StartupMsg {
@@ -541,6 +574,9 @@ impl MusicPlayerApp {
             cloud_dl_active: false,
             meta_hydrate_rx: None,
             scan_last_checkpoint: 0,
+            mobile_drawer_open: false,
+            mobile_lyrics_open: false,
+            mobile_expanded_tab: MobileExpandedTab::Player,
         }
     }
 
@@ -644,11 +680,11 @@ impl MusicPlayerApp {
     }
 
     fn import_playlist_file(&mut self) {
-        if let Some(file) = rfd::FileDialog::new()
-            .set_title(self.tr("dlg_import_pl"))
-            .add_filter(self.tr("filter_playlist"), &["wpl", "zpl", "m3u8", "m3u"])
-            .pick_file()
-        {
+        if let Some(file) = crate::platform::pick_file(
+            self.tr("dlg_import_pl"),
+            self.tr("filter_playlist"),
+            &["wpl", "zpl", "m3u8", "m3u"],
+        ) {
             match load_playlist_file(&file, self.lang()) {
                 Ok(mut pl) => {
                     let dir = default_playlists_dir();
@@ -1195,10 +1231,7 @@ impl MusicPlayerApp {
     }
 
     fn add_directory(&mut self) {
-        if let Some(folder) = rfd::FileDialog::new()
-            .set_title(self.tr("dlg_pick_folder"))
-            .pick_folder()
-        {
+        if let Some(folder) = crate::platform::pick_folder(self.tr("dlg_pick_folder")) {
             if !self.config.directories.contains(&folder) {
                 self.config.directories.push(folder);
                 self.config.save();
@@ -1210,11 +1243,11 @@ impl MusicPlayerApp {
     }
 
     fn load_manual_subtitle(&mut self) {
-        if let Some(file) = rfd::FileDialog::new()
-            .set_title(self.tr("dlg_open_lyrics"))
-            .add_filter(self.tr("filter_lyrics"), &["lrc", "srt", "vtt", "txt"])
-            .pick_file()
-        {
+        if let Some(file) = crate::platform::pick_file(
+            self.tr("dlg_open_lyrics"),
+            self.tr("filter_lyrics"),
+            &["lrc", "srt", "vtt", "txt"],
+        ) {
             let lang = self.lang();
             match load_subtitle_file(&file, lang) {
                 Ok(track) => {
@@ -2070,20 +2103,27 @@ impl MusicPlayerApp {
         }
     }
 
-    /// Titlebar with Brand on Left, Centered Search Bar, Utility Icons + Standard Windows Controls on Right
-    fn draw_titlebar(&mut self, ctx: &egui::Context, ui: &mut Ui, bar_rect: Rect) {
+    /// Titlebar with Brand on Left, Centered Search Bar, Utility Icons + Standard Windows Controls on Right.
+    /// Adapts smoothly to Desktop, Compact, and Mobile viewport widths.
+    fn draw_titlebar(&mut self, ctx: &egui::Context, ui: &mut Ui, bar_rect: Rect, layout_mode: LayoutMode) {
         let theme = self.theme;
+        let is_mobile_os = crate::platform::is_mobile();
         let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         let bar_h = bar_rect.height();
-        let bar_resp = ui.interact(bar_rect, Id::new("titlebar_drag_area"), Sense::click_and_drag());
+        let bar_resp = if is_mobile_os {
+            None
+        } else {
+            Some(ui.interact(bar_rect, Id::new("titlebar_drag_area"), Sense::click_and_drag()))
+        };
 
         ui.painter().rect_filled(bar_rect, CornerRadius::ZERO, theme.bg_shell);
 
-        // 1. Rightmost: Standard Windows 11 Caption Controls (138px); omitted on macOS (native traffic lights on left)
-        let caption_left = if cfg!(target_os = "macos") {
-            bar_rect.right() - 16.0
+        // 1. Rightmost: Standard Windows 11 Caption Controls; omitted on macOS and mobile OSes
+        let caption_left = if cfg!(target_os = "macos") || is_mobile_os {
+            bar_rect.right() - 12.0
         } else {
-            let caption_w = 46.0 * 3.0;
+            let btn_w = if layout_mode == LayoutMode::Mobile { 36.0 } else { 46.0 };
+            let caption_w = btn_w * 3.0;
             let caption_rect = Rect::from_min_max(
                 Pos2::new(bar_rect.right() - caption_w, bar_rect.top()),
                 bar_rect.max,
@@ -2106,14 +2146,25 @@ impl MusicPlayerApp {
                 self.config.save();
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
-            caption_rect.left() - 8.0
+            caption_rect.left() - 6.0
         };
 
-        // 2. Left Brand Zone + Left/Right Panel Toggles
-        let left_inset = if cfg!(target_os = "macos") { 86.0 } else { 16.0 };
+        // 2. Left Brand Zone + Panel / Drawer Toggles
+        let left_inset = if cfg!(target_os = "macos") {
+            84.0
+        } else if layout_mode == LayoutMode::Mobile {
+            10.0
+        } else {
+            16.0
+        };
+        let left_zone_w = match layout_mode {
+            LayoutMode::Desktop => 192.0,
+            LayoutMode::Compact => 98.0,
+            LayoutMode::Mobile => 34.0,
+        };
         let left_rect = Rect::from_min_max(
             Pos2::new(bar_rect.left() + left_inset, bar_rect.top()),
-            Pos2::new(bar_rect.left() + left_inset + 192.0, bar_rect.bottom()),
+            Pos2::new(bar_rect.left() + left_inset + left_zone_w, bar_rect.bottom()),
         );
         let mut left_ui = ui.new_child(
             egui::UiBuilder::new()
@@ -2121,63 +2172,160 @@ impl MusicPlayerApp {
                 .layout(Layout::left_to_right(Align::Center)),
         );
         left_ui.spacing_mut().item_spacing.x = 8.0;
-        let (logo_rect, _) = left_ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
-        left_ui
-            .painter()
-            .rect_filled(logo_rect, CornerRadius::same(6), theme.accent);
-        ui_kit::paint_icon(
-            left_ui.painter(),
-            logo_rect.center(),
-            12.0,
-            Icon::MusicNote,
-            Color32::WHITE,
-        );
-        left_ui.label(
-            egui::RichText::new("Rust Music")
-                .size(14.0)
-                .strong()
-                .color(theme.text_primary),
-        );
-        if ui_kit::icon_button(
-            &mut left_ui,
-            theme,
-            Icon::LeftPanel,
-            self.config.show_sidebar_panel,
-            28.0,
-            14.0,
-        )
-        .on_hover_text(self.tr("tip_left_panel"))
-        .clicked()
-        {
-            self.config.show_sidebar_panel = !self.config.show_sidebar_panel;
-            self.config.save();
-            crate::cloud::set_active_sources(&self.config.cloud_sources);
-        }
-        if ui_kit::icon_button(
-            &mut left_ui,
-            theme,
-            Icon::RightPanel,
-            self.config.show_subtitle_panel,
-            28.0,
-            14.0,
-        )
-        .on_hover_text(self.tr("tip_right_panel"))
-        .clicked()
-        {
-            self.config.show_subtitle_panel = !self.config.show_subtitle_panel;
-            self.config.save();
-            crate::cloud::set_active_sources(&self.config.cloud_sources);
+
+        match layout_mode {
+            LayoutMode::Desktop => {
+                let (logo_rect, _) = left_ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+                left_ui
+                    .painter()
+                    .rect_filled(logo_rect, CornerRadius::same(6), theme.accent);
+                ui_kit::paint_icon(
+                    left_ui.painter(),
+                    logo_rect.center(),
+                    12.0,
+                    Icon::MusicNote,
+                    Color32::WHITE,
+                );
+                left_ui.label(
+                    egui::RichText::new("Rust Music")
+                        .size(14.0)
+                        .strong()
+                        .color(theme.text_primary),
+                );
+                if ui_kit::icon_button(
+                    &mut left_ui,
+                    theme,
+                    Icon::LeftPanel,
+                    self.config.show_sidebar_panel,
+                    28.0,
+                    14.0,
+                )
+                .on_hover_text(self.tr("tip_left_panel"))
+                .clicked()
+                {
+                    self.config.show_sidebar_panel = !self.config.show_sidebar_panel;
+                    self.config.save();
+                    crate::cloud::set_active_sources(&self.config.cloud_sources);
+                }
+                if ui_kit::icon_button(
+                    &mut left_ui,
+                    theme,
+                    Icon::RightPanel,
+                    self.config.show_subtitle_panel,
+                    28.0,
+                    14.0,
+                )
+                .on_hover_text(self.tr("tip_right_panel"))
+                .clicked()
+                {
+                    self.config.show_subtitle_panel = !self.config.show_subtitle_panel;
+                    self.config.save();
+                    crate::cloud::set_active_sources(&self.config.cloud_sources);
+                }
+            }
+            LayoutMode::Compact => {
+                let (logo_rect, _) = left_ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+                left_ui
+                    .painter()
+                    .rect_filled(logo_rect, CornerRadius::same(6), theme.accent);
+                ui_kit::paint_icon(
+                    left_ui.painter(),
+                    logo_rect.center(),
+                    12.0,
+                    Icon::MusicNote,
+                    Color32::WHITE,
+                );
+                if ui_kit::icon_button(
+                    &mut left_ui,
+                    theme,
+                    Icon::LeftPanel,
+                    self.mobile_drawer_open,
+                    28.0,
+                    14.0,
+                )
+                .on_hover_text(self.tr("tip_left_panel"))
+                .clicked()
+                {
+                    self.mobile_drawer_open = !self.mobile_drawer_open;
+                }
+                if ui_kit::icon_button(
+                    &mut left_ui,
+                    theme,
+                    Icon::RightPanel,
+                    self.config.show_subtitle_panel,
+                    28.0,
+                    14.0,
+                )
+                .on_hover_text(self.tr("tip_right_panel"))
+                .clicked()
+                {
+                    self.config.show_subtitle_panel = !self.config.show_subtitle_panel;
+                    self.config.save();
+                    crate::cloud::set_active_sources(&self.config.cloud_sources);
+                }
+            }
+            LayoutMode::Mobile => {
+                if ui_kit::icon_button(
+                    &mut left_ui,
+                    theme,
+                    Icon::LeftPanel,
+                    self.mobile_drawer_open,
+                    32.0,
+                    16.0,
+                )
+                .on_hover_text(self.tr("tip_left_panel"))
+                .clicked()
+                {
+                    self.mobile_drawer_open = !self.mobile_drawer_open;
+                }
+            }
         }
 
-        // 3. Right edge of the search area: keep clear of the window caption (already computed above).
+        // 3. Mobile right-side quick Settings button (sits left of caption controls if any)
+        let search_right_limit = if layout_mode == LayoutMode::Mobile {
+            let settings_rect = Rect::from_min_max(
+                Pos2::new(caption_left - 34.0, bar_rect.top()),
+                Pos2::new(caption_left, bar_rect.bottom()),
+            );
+            let mut set_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(settings_rect)
+                    .layout(Layout::right_to_left(Align::Center)),
+            );
+            if ui_kit::icon_button(
+                &mut set_ui,
+                theme,
+                Icon::Settings,
+                self.show_settings,
+                32.0,
+                15.0,
+            )
+            .on_hover_text(self.tr("settings_title"))
+            .clicked()
+            {
+                self.show_settings = !self.show_settings;
+            }
+            settings_rect.left() - 6.0
+        } else {
+            caption_left
+        };
 
-        // 4. Exact Horizontally Centered Search Box
+        // 4. Search Box (centered on Desktop/Compact, full remaining width on Mobile)
         let search_id = Id::new("music_search_input");
         let is_focused = ctx.memory(|m| m.has_focus(search_id));
-        let max_avail = (caption_left - left_rect.right() - 24.0).max(160.0);
-        let search_w = (bar_rect.width() * 0.34).clamp(210.0, 430.0).min(max_avail);
-        let search_left = (bar_rect.center().x - search_w * 0.5)
-            .clamp(left_rect.right() + 12.0, (caption_left - search_w - 12.0).max(left_rect.right() + 12.0));
+        let (search_left, search_w) = if layout_mode == LayoutMode::Mobile {
+            let sl = left_rect.right() + 6.0;
+            let sw = (search_right_limit - sl).max(96.0);
+            (sl, sw)
+        } else {
+            let max_avail = (search_right_limit - left_rect.right() - 24.0).max(140.0);
+            let sw = (bar_rect.width() * 0.36).clamp(180.0, 430.0).min(max_avail);
+            let sl = (bar_rect.center().x - sw * 0.5).clamp(
+                left_rect.right() + 10.0,
+                (search_right_limit - sw - 10.0).max(left_rect.right() + 10.0),
+            );
+            (sl, sw)
+        };
         let search_rect = Rect::from_center_size(
             Pos2::new(search_left + search_w * 0.5, bar_rect.center().y),
             Vec2::new(search_w, 30.0),
@@ -2194,9 +2342,9 @@ impl MusicPlayerApp {
             .corner_radius(CornerRadius::same(8))
             .inner_margin(egui::Margin::symmetric(10, 5));
         search_frame.show(&mut search_ui, |ui| {
-            ui.set_min_width(search_w - 20.0);
+            ui.set_min_width((search_w - 20.0).max(40.0));
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.spacing_mut().item_spacing.x = 6.0;
                 let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
                 ui_kit::paint_icon(
                     ui.painter(),
@@ -2209,7 +2357,7 @@ impl MusicPlayerApp {
                 let edit = TextEdit::singleline(&mut self.search_query)
                     .id(search_id)
                     .frame(false)
-                    .desired_width((search_w - 66.0).max(80.0))
+                    .desired_width((search_w - 64.0).max(40.0))
                     .hint_text(search_hint);
                 let r = ui.add(edit);
                 if self.focus_search_requested {
@@ -2221,26 +2369,29 @@ impl MusicPlayerApp {
                     if ui_kit::icon_button(ui, theme, Icon::Close, false, 20.0, 10.0).clicked() {
                         self.search_query.clear();
                     }
-                } else if ui_kit::icon_button(
-                    ui,
-                    theme,
-                    Icon::Help,
-                    self.show_search_help,
-                    20.0,
-                    12.0,
-                )
-                .on_hover_text(self.tr("tip_search_help"))
-                .clicked()
+                } else if layout_mode != LayoutMode::Mobile
+                    && ui_kit::icon_button(
+                        ui,
+                        theme,
+                        Icon::Help,
+                        self.show_search_help,
+                        20.0,
+                        12.0,
+                    )
+                    .on_hover_text(self.tr("tip_search_help"))
+                    .clicked()
                 {
                     self.show_search_help = !self.show_search_help;
                 }
             });
         });
 
-        if bar_resp.double_clicked() {
-            ctx.send_viewport_cmd(ViewportCommand::Maximized(!is_maximized));
-        } else if bar_resp.drag_started() {
-            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+        if let Some(bar_resp) = bar_resp {
+            if bar_resp.double_clicked() {
+                ctx.send_viewport_cmd(ViewportCommand::Maximized(!is_maximized));
+            } else if bar_resp.drag_started() {
+                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+            }
         }
 
         if self.search_query != self.last_search_query
@@ -2533,9 +2684,10 @@ impl MusicPlayerApp {
         ui.painter()
             .rect_filled(card, CornerRadius::same(12), theme.bg_surface);
 
-        // Full card height so scroll fades land on the card edge; 20px side inset
-        // for layout, while horizontal rows escape it via negative margins.
-        let inner = card.shrink2(Vec2::new(20.0, 0.0));
+        // Full card height so scroll fades land on the card edge; narrower inset
+        // on compact/mobile viewports to maximize content width.
+        let side_inset = if card.width() < 520.0 { 12.0 } else { 20.0 };
+        let inner = card.shrink2(Vec2::new(side_inset, 0.0));
         let mut content_ui = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(inner)
@@ -4438,10 +4590,11 @@ impl MusicPlayerApp {
     fn draw_track_table(&mut self, ui: &mut Ui, playlist_idx: Option<usize>, scroll_id: &str) {
         let theme = self.theme;
         let total_w = ui.available_width();
+        let compact_rows = total_w < 580.0;
         let show_num = !matches!(self.active_view, ActiveView::AllSongs);
-        let w_art = 32.0;
-        let w_num = if show_num { 36.0 } else { 0.0 };
-        let w_like = 30.0;
+        let w_art = if compact_rows { 48.0 } else { 32.0 };
+        let w_num = if !compact_rows && show_num { 36.0 } else { 0.0 };
+        let w_like = if compact_rows { 36.0 } else { 30.0 };
         let w_fmt = 52.0;
         let w_sub = 46.0;
         let w_dur = 56.0;
@@ -4453,73 +4606,75 @@ impl MusicPlayerApp {
         let fixed_album_order = matches!(self.active_view, ActiveView::AlbumDetail(..));
         let cur_sort_col = if fixed_album_order { SortColumn::TrackNum } else { self.sort_col };
         let cur_sort_asc = if fixed_album_order { true } else { self.sort_asc };
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            let ind = |c: SortColumn| {
-                if cur_sort_col == c {
-                    Some(cur_sort_asc)
-                } else {
-                    None
+        if !compact_rows {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                let ind = |c: SortColumn| {
+                    if cur_sort_col == c {
+                        Some(cur_sort_asc)
+                    } else {
+                        None
+                    }
+                };
+                ui.add_space(w_art);
+                if show_num
+                    && !fixed_album_order
+                    && ui_kit::column_header(ui, theme, "#", ind(SortColumn::TrackNum), w_num, false)
+                        .clicked()
+                {
+                    self.toggle_sort(SortColumn::TrackNum);
                 }
-            };
-            ui.add_space(w_art);
-            if show_num
-                && !fixed_album_order
-                && ui_kit::column_header(ui, theme, "#", ind(SortColumn::TrackNum), w_num, false)
-                    .clicked()
-            {
-                self.toggle_sort(SortColumn::TrackNum);
-            }
-            if !fixed_album_order
-                && ui_kit::column_header(ui, theme, self.tr("col_title"), ind(SortColumn::Title), w_title, false)
-                    .clicked()
-            {
-                self.toggle_sort(SortColumn::Title);
-            }
-            if !fixed_album_order
-                && ui_kit::column_header(ui, theme, self.tr("nav_artists"), ind(SortColumn::Artist), w_artist, false)
-                    .clicked()
-            {
-                self.toggle_sort(SortColumn::Artist);
-            }
-            if !fixed_album_order
-                && ui_kit::column_header(ui, theme, self.tr("nav_albums"), ind(SortColumn::Album), w_album, false)
-                    .clicked()
-            {
-                self.toggle_sort(SortColumn::Album);
-            }
-            ui.add_space(w_like);
-            if !fixed_album_order
-                && ui_kit::column_header(ui, theme, self.tr("col_format"), ind(SortColumn::Format), w_fmt, false)
-                    .clicked()
-            {
-                self.toggle_sort(SortColumn::Format);
-            }
-            if !fixed_album_order
-                && ui_kit::column_header(ui, theme, self.tr("chip_lyrics"), ind(SortColumn::Subtitle), w_sub, false)
-                    .clicked()
-            {
-                self.toggle_sort(SortColumn::Subtitle);
-            }
-            if !fixed_album_order
-                && ui_kit::column_header(ui, theme, self.tr("col_duration"), ind(SortColumn::Duration), w_dur, true)
-                    .clicked()
-            {
-                self.toggle_sort(SortColumn::Duration);
-            }
-        });
+                if !fixed_album_order
+                    && ui_kit::column_header(ui, theme, self.tr("col_title"), ind(SortColumn::Title), w_title, false)
+                        .clicked()
+                {
+                    self.toggle_sort(SortColumn::Title);
+                }
+                if !fixed_album_order
+                    && ui_kit::column_header(ui, theme, self.tr("nav_artists"), ind(SortColumn::Artist), w_artist, false)
+                        .clicked()
+                {
+                    self.toggle_sort(SortColumn::Artist);
+                }
+                if !fixed_album_order
+                    && ui_kit::column_header(ui, theme, self.tr("nav_albums"), ind(SortColumn::Album), w_album, false)
+                        .clicked()
+                {
+                    self.toggle_sort(SortColumn::Album);
+                }
+                ui.add_space(w_like);
+                if !fixed_album_order
+                    && ui_kit::column_header(ui, theme, self.tr("col_format"), ind(SortColumn::Format), w_fmt, false)
+                        .clicked()
+                {
+                    self.toggle_sort(SortColumn::Format);
+                }
+                if !fixed_album_order
+                    && ui_kit::column_header(ui, theme, self.tr("chip_lyrics"), ind(SortColumn::Subtitle), w_sub, false)
+                        .clicked()
+                {
+                    self.toggle_sort(SortColumn::Subtitle);
+                }
+                if !fixed_album_order
+                    && ui_kit::column_header(ui, theme, self.tr("col_duration"), ind(SortColumn::Duration), w_dur, true)
+                        .clicked()
+                {
+                    self.toggle_sort(SortColumn::Duration);
+                }
+            });
 
-        let sep_y = ui.cursor().top();
-        ui.painter().line_segment(
-            [
-                Pos2::new(ui.min_rect().left(), sep_y),
-                Pos2::new(ui.min_rect().left() + total_w, sep_y),
-            ],
-            Stroke::new(1.0_f32, theme.separator),
-        );
-        ui.add_space(4.0);
+            let sep_y = ui.cursor().top();
+            ui.painter().line_segment(
+                [
+                    Pos2::new(ui.min_rect().left(), sep_y),
+                    Pos2::new(ui.min_rect().left() + total_w, sep_y),
+                ],
+                Stroke::new(1.0_f32, theme.separator),
+            );
+            ui.add_space(4.0);
+        }
 
-        let row_h = 38.0;
+        let row_h = if compact_rows { 54.0 } else { 38.0 };
         let num_rows = self.filtered_indices.len();
         let mut play_requested: Option<usize> = None;
         let mut inspect_requested: Option<(usize, bool)> = None;
@@ -4560,10 +4715,17 @@ impl MusicPlayerApp {
                     );
 
                     // Heart button hit rect inside row
-                    let like_rect = Rect::from_center_size(
-                        Pos2::new(rect.left() + w_art + w_num + w_title + w_artist + w_album + w_like * 0.5, rect.center().y),
-                        Vec2::splat(26.0),
-                    );
+                    let like_rect = if compact_rows {
+                        Rect::from_center_size(
+                            Pos2::new(rect.right() - w_like * 0.5 - 4.0, rect.center().y),
+                            Vec2::splat(32.0),
+                        )
+                    } else {
+                        Rect::from_center_size(
+                            Pos2::new(rect.left() + w_art + w_num + w_title + w_artist + w_album + w_like * 0.5, rect.center().y),
+                            Vec2::splat(26.0),
+                        )
+                    };
                     let like_resp = ui.interact(
                         like_rect,
                         ui.id().with(("row_like", track_idx)),
@@ -4571,7 +4733,83 @@ impl MusicPlayerApp {
                     );
                     let row_hovered = resp.hovered() || like_resp.hovered();
 
-                    if ui.is_rect_visible(rect) {
+                    if ui.is_rect_visible(rect) && compact_rows {
+                        let painter = ui.painter();
+                        if is_selected {
+                            painter.rect_filled(rect, CornerRadius::same(8), theme.row_selected);
+                        } else if row_hovered {
+                            painter.rect_filled(rect, CornerRadius::same(8), theme.hover_fill);
+                        }
+
+                        let cy = rect.center().y;
+                        let art_rect = Rect::from_center_size(
+                            Pos2::new(rect.left() + 22.0, cy),
+                            Vec2::splat(40.0),
+                        );
+                        ui_kit::paint_rounded_art(ui, art_rect, theme, art_tex.as_ref(), 6, Icon::MusicNote);
+                        if is_playing && is_audio_playing {
+                            painter.rect_filled(
+                                art_rect,
+                                CornerRadius::same(6),
+                                Color32::from_black_alpha(120),
+                            );
+                            ui_kit::paint_mini_equalizer(painter, art_rect.center(), Color32::WHITE, now_time);
+                        }
+
+                        let text_left = art_rect.right() + 10.0;
+                        let text_right = (like_rect.left() - 6.0).max(text_left + 40.0);
+                        let title_rect = Rect::from_min_max(
+                            Pos2::new(text_left, rect.top() + 7.0),
+                            Pos2::new(text_right, cy + 1.0),
+                        );
+                        let sub_rect = Rect::from_min_max(
+                            Pos2::new(text_left, cy + 1.0),
+                            Pos2::new(text_right, rect.bottom() - 6.0),
+                        );
+                        let title_col = if is_playing {
+                            theme.accent_text
+                        } else {
+                            theme.text_primary
+                        };
+                        painter.with_clip_rect(title_rect).text(
+                            Pos2::new(title_rect.left(), title_rect.center().y),
+                            Align2::LEFT_CENTER,
+                            &track.title,
+                            FontId::proportional(13.5),
+                            title_col,
+                        );
+                        let artist_txt = if track.artist.is_empty() {
+                            self.tr("unknown_artist")
+                        } else {
+                            &track.artist
+                        };
+                        let sub_line = format!("{} · {}", artist_txt, track.display_duration());
+                        painter.with_clip_rect(sub_rect).text(
+                            Pos2::new(sub_rect.left(), sub_rect.center().y),
+                            Align2::LEFT_CENTER,
+                            sub_line,
+                            FontId::proportional(11.5),
+                            theme.text_secondary,
+                        );
+
+                        if liked {
+                            ui_kit::paint_icon(
+                                painter,
+                                like_rect.center(),
+                                15.0,
+                                Icon::HeartFilled,
+                                theme.accent,
+                            );
+                        } else {
+                            ui_kit::paint_icon(
+                                painter,
+                                like_rect.center(),
+                                14.0,
+                                Icon::Heart,
+                                theme.text_muted,
+                            );
+                        }
+                    } else if ui.is_rect_visible(rect) {
                         let painter = ui.painter();
                         if is_selected {
                             painter.rect_filled(rect, CornerRadius::same(7), theme.row_selected);
@@ -6473,6 +6711,10 @@ impl MusicPlayerApp {
 
     /// Expanded Now Playing View: Left = Large Cover Art & Track Info, Right = Full Lyrics Stage
     fn draw_expanded_now_playing(&mut self, ui: &mut Ui, body_rect: Rect) {
+        if body_rect.width() < 720.0 {
+            self.draw_expanded_now_playing_mobile(ui, body_rect);
+            return;
+        }
         let theme = self.theme;
         let card = Rect::from_min_max(
             Pos2::new(body_rect.left() + 12.0, body_rect.top() + 0.0),
@@ -6706,6 +6948,263 @@ impl MusicPlayerApp {
         self.draw_lyrics_pane(ui, right_rect);
     }
 
+    /// Single-column Expanded Now Playing for narrow / mobile viewports (`width < 720px`)
+    /// with a segmented Player | Lyrics switcher at the top.
+    fn draw_expanded_now_playing_mobile(&mut self, ui: &mut Ui, body_rect: Rect) {
+        let theme = self.theme;
+        let card = Rect::from_min_max(
+            Pos2::new(body_rect.left() + 8.0, body_rect.top() + 2.0),
+            Pos2::new(body_rect.right() - 8.0, body_rect.bottom() - 8.0),
+        );
+        ui.painter()
+            .rect_filled(card, CornerRadius::same(14), theme.bg_surface);
+
+        let header_h = 44.0;
+        let header_rect = Rect::from_min_max(
+            Pos2::new(card.left() + 12.0, card.top() + 8.0),
+            Pos2::new(card.right() - 12.0, card.top() + 8.0 + header_h),
+        );
+        let content_rect = Rect::from_min_max(
+            Pos2::new(card.left(), header_rect.bottom() + 4.0),
+            card.max,
+        );
+
+        let mut hdr_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(header_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        if ui_kit::icon_button(
+            &mut hdr_ui,
+            theme,
+            Icon::ChevronDown,
+            false,
+            32.0,
+            16.0,
+        )
+        .on_hover_text(self.tr("btn_collapse"))
+        .clicked()
+        {
+            self.now_playing_expanded = false;
+        }
+
+        // Centered Player / Lyrics segmented tabs
+        let tab_w = 180.0_f32.min((header_rect.width() - 80.0).max(120.0));
+        let tab_rect = Rect::from_center_size(header_rect.center(), Vec2::new(tab_w, 32.0));
+        let mut tab_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(tab_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        let half_w = (tab_w - 6.0) * 0.5;
+        tab_ui.spacing_mut().item_spacing.x = 6.0;
+        let player_active = self.mobile_expanded_tab == MobileExpandedTab::Player;
+        if tab_ui
+            .add_sized(
+                Vec2::new(half_w, 30.0),
+                egui::Button::new(
+                    egui::RichText::new(self.tr("nav_all"))
+                        .size(12.0)
+                        .strong()
+                        .color(if player_active { Color32::WHITE } else { theme.text_secondary }),
+                )
+                .fill(if player_active { theme.accent } else { theme.bg_elevated })
+                .corner_radius(CornerRadius::same(8)),
+            )
+            .clicked()
+        {
+            self.mobile_expanded_tab = MobileExpandedTab::Player;
+        }
+        let lyrics_active = self.mobile_expanded_tab == MobileExpandedTab::Lyrics;
+        if tab_ui
+            .add_sized(
+                Vec2::new(half_w, 30.0),
+                egui::Button::new(
+                    egui::RichText::new(self.tr("tab_lyrics"))
+                        .size(12.0)
+                        .strong()
+                        .color(if lyrics_active { Color32::WHITE } else { theme.text_secondary }),
+                )
+                .fill(if lyrics_active { theme.accent } else { theme.bg_elevated })
+                .corner_radius(CornerRadius::same(8)),
+            )
+            .clicked()
+        {
+            self.mobile_expanded_tab = MobileExpandedTab::Lyrics;
+        }
+
+        if self.mobile_expanded_tab == MobileExpandedTab::Lyrics {
+            self.draw_lyrics_pane(ui, content_rect);
+            return;
+        }
+
+        let inner = content_rect.shrink2(Vec2::new(20.0, 10.0));
+        let mut player_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(inner)
+                .layout(Layout::top_down(Align::Center)),
+        );
+        player_ui.set_clip_rect(inner);
+        let vscale = (inner.height() / 480.0).clamp(0.55, 1.0);
+        player_ui.spacing_mut().item_spacing = Vec2::new(8.0, 10.0 * vscale);
+
+        let playing_track_idx = self.playing_track_idx;
+        let playing_track = playing_track_idx.and_then(|i| self.tracks.get(i)).cloned();
+        let is_playing = self.audio.state() == PlaybackState::Playing;
+
+        let fixed_h = 270.0 * vscale;
+        let art_size = (inner.width() - 24.0)
+            .min(inner.height() - fixed_h)
+            .clamp(96.0, 320.0);
+
+        player_ui.add_space(((inner.height() - art_size - fixed_h) * 0.25).max(4.0));
+        let (art_rect, _) = player_ui.allocate_exact_size(Vec2::splat(art_size), Sense::hover());
+        let art = self
+            .album_art_full
+            .as_ref()
+            .or(self.album_art.as_ref())
+            .or_else(|| {
+                self.album_art_path
+                    .as_ref()
+                    .and_then(|p| self.art_cache.get(p).and_then(|o| o.as_ref()))
+            });
+        if art.is_some() {
+            ui_kit::paint_rounded_art(&player_ui, art_rect, theme, art, 14, Icon::MusicNote);
+        } else {
+            ui_kit::paint_album_tile(
+                &player_ui,
+                art_rect,
+                theme,
+                None,
+                is_playing,
+                playing_track.is_some(),
+                player_ui.ctx().input(|i| i.time),
+            );
+        }
+
+        player_ui.add_space(12.0 * vscale);
+        let mut open_artist: Option<String> = None;
+        let mut open_album: Option<(String, String)> = None;
+
+        if let Some(ref tr) = playing_track {
+            player_ui.add(
+                egui::Label::new(
+                    egui::RichText::new(&tr.title)
+                        .size(19.0)
+                        .strong()
+                        .color(theme.text_primary),
+                )
+                .truncate(),
+            );
+            let has_artist = !tr.artist.is_empty();
+            let artist_txt = if has_artist {
+                tr.artist.as_str()
+            } else {
+                self.tr("unknown_artist")
+            };
+            let artist_resp = player_ui.add(
+                egui::Label::new(
+                    egui::RichText::new(artist_txt)
+                        .size(14.0)
+                        .color(theme.text_secondary),
+                )
+                .truncate()
+                .sense(if has_artist { Sense::click() } else { Sense::hover() }),
+            );
+            if artist_resp.clicked() && has_artist {
+                if let Some(name) = Self::split_artists(artist_txt).first() {
+                    open_artist = Some(name.clone());
+                }
+            }
+            if !tr.album.is_empty() {
+                let album_lbl = Self::track_album_label(tr, self.lang());
+                if player_ui
+                    .add(
+                        egui::Label::new(
+                            egui::RichText::new(album_lbl)
+                                .size(12.0)
+                                .color(theme.text_muted),
+                        )
+                        .truncate()
+                        .sense(Sense::click()),
+                    )
+                    .clicked()
+                {
+                    let (alb, aa) = tr.album_identity();
+                    open_album = Some((alb.to_string(), aa.to_string()));
+                }
+            }
+
+            player_ui.add_space(6.0 * vscale);
+            let liked = self.is_liked(&tr.path);
+            player_ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                let total_btns_w = 34.0 + 12.0 + 34.0 + 12.0 + 28.0;
+                ui.add_space(((ui.available_width() - total_btns_w) * 0.5).max(0.0));
+                if ui_kit::icon_button(
+                    ui,
+                    theme,
+                    if liked { Icon::HeartFilled } else { Icon::Heart },
+                    liked,
+                    34.0,
+                    17.0,
+                )
+                .clicked()
+                {
+                    self.toggle_like(&tr.path);
+                }
+                if ui_kit::icon_button(ui, theme, Icon::Edit, false, 34.0, 15.0)
+                    .on_hover_text(self.tr("btn_edit_metadata"))
+                    .clicked()
+                {
+                    if let Some(ti) = playing_track_idx {
+                        self.open_metadata_for_track(ti, true);
+                    }
+                }
+                self.draw_add_to_playlist_button(
+                    ui,
+                    theme,
+                    &tr.path,
+                    "mobile_expanded_add_to_playlist",
+                );
+            });
+
+            player_ui.add_space(8.0 * vscale);
+            let seek_w = (inner.width() - 8.0).max(160.0);
+            player_ui.horizontal(|ui| {
+                ui.add_space(((ui.available_width() - seek_w) * 0.5).max(0.0));
+                self.draw_seek_bar(ui, theme, seek_w);
+            });
+            player_ui.add_space(6.0 * vscale);
+            player_ui.horizontal(|ui| {
+                let btn_sz = if inner.width() < 340.0 { 36.0 } else { 42.0 };
+                let gap = if inner.width() < 340.0 { 8.0 } else { 12.0 };
+                ui.spacing_mut().item_spacing.x = gap;
+                let row_w = btn_sz * 5.0 + gap * 4.0;
+                ui.add_space(((ui.available_width() - row_w) * 0.5).max(0.0));
+                self.draw_transport_controls(ui, theme, btn_sz, gap);
+            });
+        } else {
+            player_ui.label(
+                egui::RichText::new(self.tr("player_empty_title"))
+                    .size(16.0)
+                    .strong()
+                    .color(theme.text_secondary),
+            );
+        }
+
+        if let Some(name) = open_artist {
+            self.active_view = ActiveView::ArtistDetail(name);
+            self.artist_open_album = None;
+            self.now_playing_expanded = false;
+            self.rebuild_filter();
+        } else if let Some((name, album_artist)) = open_album {
+            self.active_view = ActiveView::AlbumDetail(name, album_artist);
+            self.now_playing_expanded = false;
+            self.rebuild_filter();
+        }
+    }
+
     fn draw_add_to_playlist_button(
         &mut self,
         ui: &mut Ui,
@@ -6912,11 +7411,18 @@ impl MusicPlayerApp {
         ui.painter().rect_filled(bar_rect, CornerRadius::ZERO, theme.bg_shell);
 
         let inner = bar_rect.shrink2(Vec2::new(14.0, 10.0));
-        let left_w = (inner.width() * 0.29).clamp(210.0, 330.0);
-        // Match the right section width so the center column (transport +
-        // seek) is centered on the bar's true center line.
-        let right_w = left_w;
-        let center_w = (inner.width() - left_w - right_w - 24.0).max(240.0);
+        let show_vol_slider = inner.width() >= 760.0;
+        let left_w = if inner.width() < 860.0 {
+            (inner.width() * 0.27).clamp(160.0, 230.0)
+        } else {
+            (inner.width() * 0.29).clamp(210.0, 330.0)
+        };
+        let right_w = if show_vol_slider {
+            left_w
+        } else {
+            (inner.width() * 0.18).clamp(108.0, 160.0)
+        };
+        let center_w = (inner.width() - left_w - right_w - 24.0).max(200.0);
 
         let left_rect = Rect::from_min_size(inner.min, Vec2::new(left_w, inner.height()));
         let center_rect = Rect::from_min_size(
@@ -6927,7 +7433,7 @@ impl MusicPlayerApp {
         );
         let right_rect = Rect::from_min_size(
             Pos2::new(center_rect.right() + 12.0, inner.top()),
-            Vec2::new((inner.right() - (center_rect.right() + 12.0)).max(130.0), inner.height()),
+            Vec2::new((inner.right() - (center_rect.right() + 12.0)).max(96.0), inner.height()),
         );
 
         // Left: Clickable Album Artwork Tile + Track Info + Like / Playlist Buttons
@@ -7169,11 +7675,13 @@ impl MusicPlayerApp {
                 self.now_playing_expanded = !self.now_playing_expanded;
             }
 
-            let mut vol = self.audio.volume() as f64;
-            let (_, vol_changed) = ui_kit::modern_slider(&mut right_ui, theme, &mut vol, 0.0, 1.0, 92.0);
-            if vol_changed {
-                self.audio.set_volume(vol as f32);
-                self.config.volume = vol as f32;
+            if show_vol_slider {
+                let mut vol = self.audio.volume() as f64;
+                let (_, vol_changed) = ui_kit::modern_slider(&mut right_ui, theme, &mut vol, 0.0, 1.0, 92.0);
+                if vol_changed {
+                    self.audio.set_volume(vol as f32);
+                    self.config.volume = vol as f32;
+                }
             }
             let vol_icon = if self.audio.is_muted() || self.audio.volume() <= 0.001 {
                 Icon::VolumeMuted
@@ -7186,6 +7694,269 @@ impl MusicPlayerApp {
             {
                 self.audio.toggle_mute();
             }
+        }
+    }
+
+    /// Floating mini-player bar shown above the bottom tab bar on Mobile (`width < 640px`).
+    fn draw_mobile_mini_player(&mut self, ui: &mut Ui, bar_rect: Rect) {
+        let theme = self.theme;
+        let playing_track = self.playing_track_idx.and_then(|i| self.tracks.get(i)).cloned();
+        let is_playing = self.audio.state() == PlaybackState::Playing;
+
+        let pill = bar_rect.shrink2(Vec2::new(8.0, 3.0));
+        ui.painter()
+            .rect_filled(pill, CornerRadius::same(12), theme.bg_elevated);
+        ui.painter().rect_stroke(
+            pill,
+            CornerRadius::same(12),
+            Stroke::new(1.0_f32, theme.separator),
+            egui::StrokeKind::Inside,
+        );
+
+        // Thin playback progress strip along the top edge of the mini-player
+        let dur = self.audio.duration_secs().unwrap_or(0.0);
+        let pos = self.audio.position_secs();
+        let frac = if dur > 0.01 { (pos / dur).clamp(0.0, 1.0) as f32 } else { 0.0 };
+        if frac > 0.0 {
+            let prog_rect = Rect::from_min_max(
+                Pos2::new(pill.left() + 10.0, pill.top() + 1.0),
+                Pos2::new(pill.left() + 10.0 + (pill.width() - 20.0) * frac, pill.top() + 3.0),
+            );
+            ui.painter()
+                .rect_filled(prog_rect, CornerRadius::same(1), theme.accent);
+        }
+
+        let controls_w = 84.0;
+        let info_rect = Rect::from_min_max(
+            Pos2::new(pill.left() + 8.0, pill.top() + 4.0),
+            Pos2::new((pill.right() - controls_w - 6.0).max(pill.left() + 60.0), pill.bottom() - 4.0),
+        );
+        let info_resp = ui.interact(
+            info_rect,
+            Id::new("mobile_mini_player_expand"),
+            Sense::click(),
+        );
+        if info_resp.clicked() {
+            self.now_playing_expanded = true;
+            self.mobile_drawer_open = false;
+        }
+
+        let mut info_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(info_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        info_ui.set_clip_rect(info_rect);
+        info_ui.spacing_mut().item_spacing.x = 10.0;
+        info_ui.style_mut().interaction.selectable_labels = false;
+        let art_sz = (info_rect.height() - 4.0).clamp(34.0, 44.0);
+        let (art_rect, _) = info_ui.allocate_exact_size(Vec2::splat(art_sz), Sense::hover());
+        let bar_art = self.album_art.as_ref().or_else(|| {
+            self.album_art_path
+                .as_ref()
+                .and_then(|p| self.art_cache.get(p).and_then(|o| o.as_ref()))
+        });
+        ui_kit::paint_album_tile(
+            &info_ui,
+            art_rect,
+            theme,
+            bar_art,
+            is_playing,
+            playing_track.is_some(),
+            info_ui.ctx().input(|i| i.time),
+        );
+        info_ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            let (t_title, t_sub) = if let Some(ref tr) = playing_track {
+                let sub = if tr.artist.is_empty() {
+                    tr.format.clone()
+                } else {
+                    tr.artist.clone()
+                };
+                (tr.title.clone(), sub)
+            } else {
+                (
+                    self.tr("player_empty_title").to_string(),
+                    self.tr("player_empty_sub").to_string(),
+                )
+            };
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(t_title)
+                        .size(13.0)
+                        .strong()
+                        .color(theme.text_primary),
+                )
+                .truncate(),
+            );
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(t_sub)
+                        .size(11.0)
+                        .color(theme.text_secondary),
+                )
+                .truncate(),
+            );
+        });
+
+        let ctrl_rect = Rect::from_min_max(
+            Pos2::new(pill.right() - controls_w, pill.top()),
+            Pos2::new(pill.right() - 6.0, pill.bottom()),
+        );
+        let mut ctrl_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(ctrl_rect)
+                .layout(Layout::right_to_left(Align::Center)),
+        );
+        ctrl_ui.spacing_mut().item_spacing.x = 6.0;
+        if ui_kit::icon_button(&mut ctrl_ui, theme, Icon::Next, false, 34.0, 16.0).clicked() {
+            self.play_next(false);
+        }
+        let play_icon = if is_playing { Icon::Pause } else { Icon::Play };
+        if ui_kit::icon_button(&mut ctrl_ui, theme, play_icon, is_playing, 36.0, 17.0).clicked() {
+            if self.playing_track_idx.is_none() {
+                if let Some(&first) = self.filtered_indices.first() {
+                    self.play_track_index(first);
+                }
+            } else {
+                self.audio.toggle_play_pause();
+            }
+        }
+    }
+
+    /// 5-tab mobile bottom navigation bar (Home, Songs, Albums, Lyrics/Queue, Menu).
+    fn draw_mobile_bottom_nav(&mut self, ui: &mut Ui, nav_rect: Rect) {
+        let theme = self.theme;
+        ui.painter()
+            .rect_filled(nav_rect, CornerRadius::ZERO, theme.bg_shell);
+        ui.painter().line_segment(
+            [
+                Pos2::new(nav_rect.left(), nav_rect.top()),
+                Pos2::new(nav_rect.right(), nav_rect.top()),
+            ],
+            Stroke::new(1.0_f32, theme.separator),
+        );
+
+        let items = [
+            (0usize, Icon::Home, self.tr("nav_home").to_string(), !self.mobile_lyrics_open && self.active_view == ActiveView::Home),
+            (1, Icon::MusicNote, self.tr("nav_all").to_string(), !self.mobile_lyrics_open && self.active_view == ActiveView::AllSongs),
+            (2, Icon::Album, self.tr("nav_albums").to_string(), !self.mobile_lyrics_open && matches!(self.active_view, ActiveView::Albums | ActiveView::AlbumDetail(..))),
+            (3, Icon::Lyrics, self.tr("tab_lyrics").to_string(), self.mobile_lyrics_open),
+            (4, Icon::Playlist, self.tr("nav_playlists").to_string(), self.mobile_drawer_open),
+        ];
+
+        let tab_w = nav_rect.width() / items.len() as f32;
+        for (idx, icon, label, active) in items {
+            let r = Rect::from_min_size(
+                Pos2::new(nav_rect.left() + tab_w * idx as f32, nav_rect.top()),
+                Vec2::new(tab_w, nav_rect.height()),
+            );
+            let resp = ui.interact(r, Id::new(("mobile_nav_tab", idx)), Sense::click());
+            let col = if active {
+                theme.accent_text
+            } else if resp.hovered() {
+                theme.text_primary
+            } else {
+                theme.text_muted
+            };
+            ui_kit::paint_icon(
+                ui.painter(),
+                Pos2::new(r.center().x, r.top() + 19.0),
+                17.0,
+                icon,
+                col,
+            );
+            ui.painter().text(
+                Pos2::new(r.center().x, r.bottom() - 12.0),
+                Align2::CENTER_CENTER,
+                label,
+                FontId::proportional(10.0),
+                col,
+            );
+            if resp.clicked() {
+                match idx {
+                    0 => {
+                        self.active_view = ActiveView::Home;
+                        self.mobile_lyrics_open = false;
+                        self.mobile_drawer_open = false;
+                        self.rebuild_filter();
+                    }
+                    1 => {
+                        self.active_view = ActiveView::AllSongs;
+                        self.mobile_lyrics_open = false;
+                        self.mobile_drawer_open = false;
+                        self.rebuild_filter();
+                    }
+                    2 => {
+                        self.active_view = ActiveView::Albums;
+                        self.mobile_lyrics_open = false;
+                        self.mobile_drawer_open = false;
+                        self.rebuild_filter();
+                    }
+                    3 => {
+                        self.mobile_lyrics_open = !self.mobile_lyrics_open;
+                        self.mobile_drawer_open = false;
+                    }
+                    4 => {
+                        self.mobile_drawer_open = !self.mobile_drawer_open;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Slide-over navigation drawer for Mobile and Compact viewports.
+    fn draw_mobile_drawer(&mut self, ctx: &egui::Context, body_rect: Rect) {
+        if !self.mobile_drawer_open {
+            return;
+        }
+        let theme = self.theme;
+        let drawer_w = (body_rect.width() * 0.78).clamp(220.0, 290.0);
+        let drawer_rect = Rect::from_min_max(
+            body_rect.min,
+            Pos2::new(body_rect.left() + drawer_w, body_rect.bottom()),
+        );
+        let backdrop_rect = Rect::from_min_max(
+            Pos2::new(drawer_rect.right(), body_rect.top()),
+            body_rect.max,
+        );
+
+        let prev_view = self.active_view.clone();
+        let prev_settings = self.show_settings;
+
+        egui::Area::new(Id::new("mobile_nav_drawer_backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(backdrop_rect.min)
+            .show(ctx, |ui| {
+                let (r, resp) = ui.allocate_exact_size(backdrop_rect.size(), Sense::click());
+                ui.painter()
+                    .rect_filled(r, CornerRadius::ZERO, Color32::from_black_alpha(120));
+                if resp.clicked() {
+                    self.mobile_drawer_open = false;
+                }
+            });
+
+        egui::Area::new(Id::new("mobile_nav_drawer_panel"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(drawer_rect.min)
+            .show(ctx, |ui| {
+                ui.set_min_size(drawer_rect.size());
+                ui.set_max_size(drawer_rect.size());
+                let frame = egui::Frame::NONE
+                    .fill(theme.bg_shell)
+                    .stroke(Stroke::new(1.0_f32, theme.separator));
+                frame.show(ui, |ui| {
+                    ui.set_min_size(drawer_rect.size());
+                    ui.set_max_size(drawer_rect.size());
+                    self.draw_sidebar(ui);
+                });
+            });
+
+        // Auto-close the drawer after choosing a destination or opening settings
+        if self.active_view != prev_view || (!prev_settings && self.show_settings) {
+            self.mobile_drawer_open = false;
+            self.mobile_lyrics_open = false;
         }
     }
 
@@ -7205,11 +7976,14 @@ impl MusicPlayerApp {
                 spread: 0,
                 color: Color32::from_black_alpha(140),
             });
+        let screen = ctx.screen_rect();
+        let modal_w = (screen.width() - 24.0).clamp(300.0, 700.0);
+        let modal_h = (screen.height() - 40.0).clamp(320.0, 500.0);
         egui::Window::new("settings_modal")
             .title_bar(false)
             .collapsible(false)
             .resizable(false)
-            .fixed_size(Vec2::new(700.0, 500.0))
+            .fixed_size(Vec2::new(modal_w, modal_h))
             .frame(modal_frame)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
@@ -7879,11 +8653,14 @@ impl MusicPlayerApp {
                 color: Color32::from_black_alpha(140),
             });
         let mut apply_dsp = false;
+        let screen = ctx.screen_rect();
+        let eq_w = (screen.width() - 24.0).clamp(300.0, 800.0);
+        let eq_h = (screen.height() - 40.0).clamp(340.0, 620.0);
         egui::Window::new("eq_window")
             .title_bar(false)
             .collapsible(false)
             .resizable(false)
-            .fixed_size(Vec2::new(800.0, 620.0))
+            .fixed_size(Vec2::new(eq_w, eq_h))
             .frame(modal_frame)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
@@ -8174,7 +8951,7 @@ impl MusicPlayerApp {
                     .find(|d| crate::cloud::is_cloud_mount_path(d))
                     .cloned()
             })
-            .or_else(|| rfd::FileDialog::new().pick_folder());
+            .or_else(|| crate::platform::pick_folder(self.tr("dlg_pick_folder")));
         let Some(dir) = target_dir else {
             return;
         };
@@ -8264,12 +9041,14 @@ impl MusicPlayerApp {
             return;
         }
         let theme = self.theme;
+        let max_w = (ctx.screen_rect().width() - 36.0).clamp(260.0, 380.0);
         egui::Window::new(self.tr("cloud_modal_title"))
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.set_min_width(380.0);
+                ui.set_min_width(max_w);
+                ui.set_max_width(max_w);
                 ui.spacing_mut().item_spacing.y = 8.0;
 
                 // Source type switch
@@ -8426,12 +9205,14 @@ impl MusicPlayerApp {
         }
         let theme = self.theme;
         let pl_name_hint = self.tr("pl_name_hint");
+        let max_w = (ctx.screen_rect().width() - 36.0).clamp(260.0, 320.0);
         egui::Window::new(self.tr("modal_new_pl"))
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.set_min_width(320.0);
+                ui.set_min_width(max_w);
+                ui.set_max_width(max_w);
                 ui.spacing_mut().item_spacing.y = 10.0;
                 ui.label(
                     egui::RichText::new(self.tr("modal_new_pl_desc"))
@@ -8504,12 +9285,14 @@ impl MusicPlayerApp {
         let theme = self.theme;
         let name = pl.name.clone();
         let msg = self.tr("pl_dup_confirm").replace("{name}", &name);
+        let max_w = (ctx.screen_rect().width() - 36.0).clamp(260.0, 340.0);
         egui::Window::new(self.tr("modal_dup_pl"))
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.set_min_width(340.0);
+                ui.set_min_width(max_w);
+                ui.set_max_width(max_w);
                 ui.spacing_mut().item_spacing.y = 12.0;
                 ui.label(
                     egui::RichText::new(msg)
@@ -8587,9 +9370,21 @@ impl MusicPlayerApp {
             FontId::proportional(12.5),
             theme.text_primary.gamma_multiply(progress),
         );
-        let w = (galley.size().x + 42.0).clamp(180.0, 340.0);
+        let w = (galley.size().x + 42.0).clamp(180.0, (screen.width() - 24.0).clamp(180.0, 340.0));
+        let is_mobile_layout = layout_mode_for_width(screen.width()) == LayoutMode::Mobile;
+        let (_, safe_bottom) = crate::platform::safe_area_insets();
+        let center_x = if is_mobile_layout {
+            screen.center().x
+        } else {
+            screen.right() - w * 0.5 - 20.0
+        };
+        let bottom_offset = if is_mobile_layout {
+            136.0 + safe_bottom
+        } else {
+            104.0
+        };
         let rect = Rect::from_center_size(
-            Pos2::new(screen.right() - w * 0.5 - 20.0, screen.bottom() - 104.0 + y_off),
+            Pos2::new(center_x, screen.bottom() - bottom_offset + y_off),
             Vec2::new(w, 38.0),
         );
 
@@ -8628,12 +9423,14 @@ impl MusicPlayerApp {
             return;
         }
         let theme = self.theme;
+        let max_w = (ctx.screen_rect().width() - 36.0).clamp(260.0, 380.0);
         egui::Window::new(self.tr("help_title"))
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.set_min_width(380.0);
+                ui.set_min_width(max_w);
+                ui.set_max_width(max_w);
                 ui.label(
                     egui::RichText::new(self.tr("help_desc"))
                         .size(13.0)
@@ -8728,19 +9525,46 @@ impl eframe::App for MusicPlayerApp {
 
         let theme = self.theme;
         let panel_frame = egui::Frame::NONE.fill(theme.bg_shell);
+        let mut drawer_body_rect: Option<Rect> = None;
 
         egui::CentralPanel::default().frame(panel_frame).show(ctx, |ui| {
-            let screen = ctx.screen_rect();
+            let raw_screen = ctx.screen_rect();
+            let (safe_top, safe_bottom) = crate::platform::safe_area_insets();
+            let screen = Rect::from_min_max(
+                Pos2::new(raw_screen.left(), raw_screen.top() + safe_top),
+                Pos2::new(raw_screen.right(), (raw_screen.bottom() - safe_bottom).max(raw_screen.top() + safe_top + 200.0)),
+            );
+            let layout_mode = layout_mode_for_width(screen.width());
+            if layout_mode == LayoutMode::Desktop {
+                self.mobile_drawer_open = false;
+                self.mobile_lyrics_open = false;
+            }
+
             let titlebar_h = crate::TITLEBAR_HEIGHT;
-            let player_h = if self.now_playing_expanded { 0.0 } else { 84.0 };
+            let mobile_nav_h = if layout_mode == LayoutMode::Mobile && !self.now_playing_expanded {
+                56.0
+            } else {
+                0.0
+            };
+            let player_h = if self.now_playing_expanded {
+                0.0
+            } else if layout_mode == LayoutMode::Mobile {
+                60.0
+            } else {
+                84.0
+            };
 
             let titlebar_rect = Rect::from_min_max(
                 screen.min,
                 Pos2::new(screen.right(), screen.top() + titlebar_h),
             );
-            let player_rect = Rect::from_min_max(
-                Pos2::new(screen.left(), screen.bottom() - player_h),
+            let bottom_nav_rect = Rect::from_min_max(
+                Pos2::new(screen.left(), screen.bottom() - mobile_nav_h),
                 screen.max,
+            );
+            let player_rect = Rect::from_min_max(
+                Pos2::new(screen.left(), bottom_nav_rect.top() - player_h),
+                Pos2::new(screen.right(), bottom_nav_rect.top()),
             );
             let body_rect = Rect::from_min_max(
                 Pos2::new(screen.left(), titlebar_rect.bottom()),
@@ -8748,11 +9572,54 @@ impl eframe::App for MusicPlayerApp {
             );
 
             // 1. Titlebar
-            self.draw_titlebar(ctx, ui, titlebar_rect);
+            self.draw_titlebar(ctx, ui, titlebar_rect, layout_mode);
 
-            // 2. Main Body (Expanded Now Playing / Normal 3-Pane Split)
+            // 2. Main Body (Expanded Now Playing / Responsive Mobile, Compact, or Desktop Layout)
             if self.now_playing_expanded {
                 self.draw_expanded_now_playing(ui, body_rect);
+            } else if layout_mode == LayoutMode::Mobile {
+                let card = Rect::from_min_max(
+                    Pos2::new(body_rect.left() + 6.0, body_rect.top() + 2.0),
+                    Pos2::new(body_rect.right() - 6.0, body_rect.bottom() - 4.0),
+                );
+                if self.mobile_lyrics_open {
+                    self.draw_right_panel(ui, card);
+                } else {
+                    self.draw_content_pane(ui, card);
+                }
+                drawer_body_rect = Some(body_rect);
+            } else if layout_mode == LayoutMode::Compact {
+                let gap = 10.0;
+                let pad = 10.0;
+                if self.config.show_subtitle_panel && body_rect.width() >= 760.0 {
+                    let right_w = (body_rect.width() * 0.36).clamp(RIGHT_PANEL_MIN_W, 340.0);
+                    let content_card = Rect::from_min_max(
+                        Pos2::new(body_rect.left() + pad, body_rect.top() + 2.0),
+                        Pos2::new(
+                            (body_rect.right() - pad - right_w - gap).max(body_rect.left() + pad + 200.0),
+                            body_rect.bottom() - 4.0,
+                        ),
+                    );
+                    let right_card = Rect::from_min_max(
+                        Pos2::new(content_card.right() + gap, body_rect.top() + 2.0),
+                        Pos2::new(body_rect.right() - pad, body_rect.bottom() - 4.0),
+                    );
+                    self.draw_content_pane(ui, content_card);
+                    self.draw_right_panel(ui, right_card);
+                } else if self.config.show_subtitle_panel {
+                    let card = Rect::from_min_max(
+                        Pos2::new(body_rect.left() + pad, body_rect.top() + 2.0),
+                        Pos2::new(body_rect.right() - pad, body_rect.bottom() - 4.0),
+                    );
+                    self.draw_right_panel(ui, card);
+                } else {
+                    let card = Rect::from_min_max(
+                        Pos2::new(body_rect.left() + pad, body_rect.top() + 2.0),
+                        Pos2::new(body_rect.right() - pad, body_rect.bottom() - 4.0),
+                    );
+                    self.draw_content_pane(ui, card);
+                }
+                drawer_body_rect = Some(body_rect);
             } else {
                 let total_w = body_rect.width();
                 let gap = 10.0;
@@ -8881,11 +9748,20 @@ impl eframe::App for MusicPlayerApp {
                 }
             }
 
-            // 3. Sleek Bottom Now Playing Bar (hidden while expanded view is open)
+            // 3. Bottom Bar (Desktop/Compact Player Bar or Mobile Mini-Player + Bottom Nav)
             if !self.now_playing_expanded {
-                self.draw_player_bar(ui, player_rect);
+                if layout_mode == LayoutMode::Mobile {
+                    self.draw_mobile_mini_player(ui, player_rect);
+                    self.draw_mobile_bottom_nav(ui, bottom_nav_rect);
+                } else {
+                    self.draw_player_bar(ui, player_rect);
+                }
             }
         });
+
+        if let Some(body_rect) = drawer_body_rect {
+            self.draw_mobile_drawer(ctx, body_rect);
+        }
 
         self.draw_toast(ctx);
         self.draw_search_help_sheet(ctx);
@@ -8896,7 +9772,19 @@ impl eframe::App for MusicPlayerApp {
         self.draw_eq_window(ctx);
     }
 
+    #[cfg(not(target_os = "ios"))]
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_on_exit();
+    }
+
+    #[cfg(target_os = "ios")]
+    fn on_exit(&mut self) {
+        self.save_on_exit();
+    }
+}
+
+impl MusicPlayerApp {
+    fn save_on_exit(&mut self) {
         self.audio.stop();
         crate::cloud::cleanup_temp_cache();
         self.finalize_listen_session();
@@ -9002,41 +9890,11 @@ fn settings_slider_row(
 }
 
 fn reveal_file_in_os(path: &Path) {
-    #[cfg(target_os = "windows")]
-    {
-        let _ = std::process::Command::new("explorer")
-            .args(["/select,", path.display().to_string().as_str()])
-            .spawn();
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = std::process::Command::new("open")
-            .arg("-R")
-            .arg(path)
-            .spawn();
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        if let Some(parent) = path.parent() {
-            let _ = std::process::Command::new("xdg-open").arg(parent).spawn();
-        }
-    }
+    crate::platform::reveal_file_in_os(path);
 }
 
 fn open_folder_in_os(path: &Path) {
-    let _ = std::fs::create_dir_all(path);
-    #[cfg(target_os = "windows")]
-    {
-        let _ = std::process::Command::new("explorer").arg(path).spawn();
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = std::process::Command::new("open").arg(path).spawn();
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
-    }
+    crate::platform::open_folder_in_os(path);
 }
 
 const SIDEBAR_MIN_W: f32 = 172.0;
@@ -9161,6 +10019,17 @@ mod tests {
 
     fn resolver<'a>(tracks: &'a [PathBuf]) -> impl Fn(&Path) -> Option<usize> + 'a {
         move |p| tracks.iter().position(|t| t == p)
+    }
+
+    #[test]
+    fn layout_mode_adapts_to_viewport_width() {
+        assert_eq!(layout_mode_for_width(375.0), LayoutMode::Mobile);
+        assert_eq!(layout_mode_for_width(639.0), LayoutMode::Mobile);
+        assert_eq!(layout_mode_for_width(640.0), LayoutMode::Compact);
+        assert_eq!(layout_mode_for_width(820.0), LayoutMode::Compact);
+        assert_eq!(layout_mode_for_width(959.0), LayoutMode::Compact);
+        assert_eq!(layout_mode_for_width(960.0), LayoutMode::Desktop);
+        assert_eq!(layout_mode_for_width(1440.0), LayoutMode::Desktop);
     }
 
     #[test]

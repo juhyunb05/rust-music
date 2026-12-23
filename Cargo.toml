@@ -2,7 +2,15 @@
 name = "rustmusic"
 version = "0.1.0"
 edition = "2021"
-description = "Rust Music - modern desktop music player with full metadata search and real-time subtitles"
+description = "Rust Music - modern cross-platform music player with full metadata search and real-time subtitles"
+
+[lib]
+name = "rustmusic"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[[bin]]
+name = "rustmusic"
+path = "src/main.rs"
 
 [package.metadata.winresource]
 ProductName = "Rust Music"
@@ -10,12 +18,10 @@ FileDescription = "Rust Music"
 OriginalFilename = "rustmusic.exe"
 
 [dependencies]
-eframe = { version = "0.31", features = ["glow", "wgpu"] }
 egui = "0.31"
 rodio = { version = "0.20", features = ["symphonia-all"] }
 symphonia = { version = "0.5", default-features = false, features = ["aac", "flac", "isomp4", "mp3", "vorbis", "wav", "pcm", "adpcm"] }
 lofty = "0.22"
-rfd = "0.15"
 walkdir = "2.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -25,6 +31,20 @@ ureq = { version = "2", features = ["json"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "bmp", "gif"] }
 lucide-static-svg = { version = "1.93", default-features = false, features = ["svg"] }
 raw-window-handle = "0.6"
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+eframe = { version = "0.31", features = ["glow", "wgpu"] }
+rfd = "0.15"
+
+[target.'cfg(target_os = "android")'.dependencies]
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "wgpu", "android-game-activity"] }
+winit = { version = "0.30", features = ["android-game-activity"] }
+android_logger = "0.14"
+log = "0.4"
+
+[target.'cfg(target_os = "ios")'.dependencies]
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "wgpu"] }
+log = "0.4"
 
 [build-dependencies]
 winresource = "0.1"

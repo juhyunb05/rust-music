@@ -2,8 +2,8 @@
 
 Apple Music / Spotify 스타일의 모던한 경량 음악 플레이어입니다. 로컬 음악 라이브러리를 태그 기반으로 검색·재생하고, 실시간 가사와 온디바이스 추천을 지원합니다.
 
-- 실행 파일: `rustmusic.exe` (Windows, 단일 파일) / `Rust Music.app` (macOS)
-- 플랫폼: Windows 10/11 (64비트), macOS 11+ (Apple Silicon / Intel)
+- 실행 파일: `rustmusic.exe` (Windows, 단일 파일) / `Rust Music.app` (macOS) / Android (`mobile/android`) / iOS (`mobile/ios`)
+- 플랫폼: Windows 10/11 (64비트), macOS 11+ (Apple Silicon / Intel), Android 8.0+ (API 26+), iOS 15+
 - UI 언어: 한국어, English, 日本語, 简体中文, Español, Deutsch, Français
 
 ## 주요 기능
@@ -61,6 +61,10 @@ Apple Music / Spotify 스타일의 모던한 경량 음악 플레이어입니다
 
 ### UI
 - Apple Music / Spotify 스타일의 모던 UI, 둥근 모서리와 커스텀 타이틀바
+- 창 폭에 따라 자동 전환되는 반응형 레이아웃
+  - **데스크톱 (`>= 960px`)**: 사이드바 + 메인 + 가사/대기열 3단 분할 및 하단 풀 플레이어 바
+  - **컴팩트/태블릿 (`640px ~ 959px`)**: 슬라이드 오버 내비게이션 드로어 + 적응형 플레이어 바
+  - **모바일 (`< 640px`)**: 상단 검색 헤더, 2줄 터치 친화적 곡 리스트, 하단 미니 플레이어 + 5탭 내비게이션 바, 단일 열 확장 플레이어(플레이어/가사 전환)
 - 라이트/다크 테마 전환
 - 7개 언어 UI
 
@@ -133,6 +137,34 @@ cargo run --release
 - 번들에는 `assets/icon.icns`와 `Info.plist`가 자동 포함됩니다.
 - 설치하려면 생성된 `target/release/Rust Music.app`을 `/Applications`로 복사하세요.
 - macOS에서는 네이티브 신호등 창 버튼(닫기/최소화/확대)과 Finder 표시(`open -R`), `Cmd+F` 검색 단축키를 지원합니다.
+
+### Android
+
+Rust Android 타겟(`aarch64-linux-android`, 에뮬레이터용 `x86_64-linux-android`)과 Android NDK가 설치된 환경에서:
+
+```bash
+# Rust 공유 라이브러리(librustmusic.so) 빌드 및 jniLibs 복사
+./scripts/build-android.sh arm64   # 실기기 (arm64-v8a)
+./scripts/build-android.sh all     # 실기기 + 에뮬레이터 (arm64-v8a, x86_64)
+```
+
+그다음 Android Studio에서 `mobile/android` 프로젝트를 열어 실행하거나 APK를 빌드합니다.
+
+### iOS (iPhone / iPad)
+
+Xcode와 Rust iOS 타겟(`aarch64-apple-ios-sim`, `aarch64-apple-ios`)이 설치된 macOS 환경에서:
+
+```bash
+# 정적 라이브러리(librustmusic.a) 수동 빌드 (Xcode 빌드 시에도 자동 실행됨)
+./scripts/build-ios.sh sim debug     # iOS 시뮬레이터
+./scripts/build-ios.sh device release # 실기기 (iPhone/iPad)
+
+# Xcode 프로젝트 열기
+open mobile/ios/RustMusic.xcodeproj
+```
+
+- iOS 파일 앱(`나의 iPhone > Rust Music`)에서 음악 파일을 바로 추가할 수 있도록 `UIFileSharingEnabled`가 활성화되어 있습니다.
+- 백그라운드 오디오 재생(`UIBackgroundModes: audio`)을 지원합니다.
 
 ### 테스트
 
