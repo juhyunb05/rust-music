@@ -584,12 +584,9 @@ pub fn lrc_cache_file_for(audio_path: &Path) -> PathBuf {
     let mut hasher = DefaultHasher::new();
     audio_path.to_string_lossy().to_lowercase().hash(&mut hasher);
     let hash = hasher.finish();
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        let dir = PathBuf::from(appdata).join(crate::APPDATA_DIR).join("lrc_cache");
-        let _ = std::fs::create_dir_all(&dir);
-        return dir.join(format!("{:016x}.lrc", hash));
-    }
-    PathBuf::from(format!("lrc_cache_{:016x}.lrc", hash))
+    let dir = crate::app_data_dir().join("lrc_cache");
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join(format!("{:016x}.lrc", hash))
 }
 
 /// Save a synced SubtitleTrack as a `.lrc` file right next to the audio file

@@ -16,30 +16,42 @@ pub struct Playlist {
     pub tracks: Vec<PathBuf>,
 }
 
-/// Compare two filesystem paths reliably on Windows (case-insensitive & slash-normalized)
+/// Compare two filesystem paths reliably across platforms.
 pub fn paths_equal(a: &Path, b: &Path) -> bool {
     let norm = |p: &Path| -> String {
-        p.to_string_lossy()
-            .replace('/', "\\")
-            .trim_end_matches('\\')
-            .to_lowercase()
+        #[cfg(target_os = "windows")]
+        {
+            p.to_string_lossy()
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_lowercase()
+        }
+        #[cfg(target_os = "macos")]
+        {
+            p.to_string_lossy()
+                .trim_end_matches('/')
+                .to_lowercase()
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            p.to_string_lossy()
+                .trim_end_matches('/')
+                .to_string()
+        }
     };
     norm(a) == norm(b)
 }
 
-/// Windows Media Player default playlist folder: `%USERPROFILE%\Music\Playlists`
+/// Default playlist folder:
+/// - Windows: `%USERPROFILE%\Music\Playlists` (WMP compatible)
+/// - macOS / Unix: `$HOME/Music/Playlists`
 pub fn default_playlists_dir() -> PathBuf {
-    if let Ok(profile) = std::env::var("USERPROFILE") {
-        let dir = PathBuf::from(profile).join("Music").join("Playlists");
+    if let Some(music_dir) = crate::user_music_dir() {
+        let dir = music_dir.join("Playlists");
         let _ = std::fs::create_dir_all(&dir);
         return dir;
     }
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        let dir = PathBuf::from(appdata).join(crate::APPDATA_DIR).join("Playlists");
-        let _ = std::fs::create_dir_all(&dir);
-        return dir;
-    }
-    let dir = PathBuf::from("Playlists");
+    let dir = crate::app_data_dir().join("Playlists");
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
@@ -345,14 +357,21 @@ mod tests {
     fn test_wpl_roundtrip() {
         let dir = std::env::temp_dir();
         let path = dir.join("test_playlist_roundtrip.wpl");
+        #[cfg(target_os = "windows")]
+        let tracks = vec![
+            PathBuf::from(r"C:\Music\Artist\Track & 1.mp3"),
+            PathBuf::from(r"C:\Music\夜桜.flac"),
+        ];
+        #[cfg(not(target_os = "windows"))]
+        let tracks = vec![
+            PathBuf::from("/Music/Artist/Track & 1.mp3"),
+            PathBuf::from("/Music/夜桜.flac"),
+        ];
         let pl = Playlist {
             name: "Night & Chill <Mix>".to_string(),
             path: path.clone(),
             format: PlaylistFormat::Wpl,
-            tracks: vec![
-                PathBuf::from(r"C:\Music\Artist\Track & 1.mp3"),
-                PathBuf::from(r"C:\Music\夜桜.flac"),
-            ],
+            tracks,
         };
         save_playlist(&pl, Lang::Ko).expect("save wpl");
         let loaded = load_playlist_file(&path, Lang::Ko).expect("load wpl");
@@ -368,11 +387,15 @@ mod tests {
     fn test_m3u_roundtrip() {
         let dir = std::env::temp_dir();
         let path = dir.join("test_playlist_roundtrip.m3u8");
+        #[cfg(target_os = "windows")]
+        let tracks = vec![PathBuf::from(r"C:\Music\SongA.mp3")];
+        #[cfg(not(target_os = "windows"))]
+        let tracks = vec![PathBuf::from("/Music/SongA.mp3")];
         let pl = Playlist {
             name: "test_playlist_roundtrip".to_string(),
             path: path.clone(),
             format: PlaylistFormat::M3u8,
-            tracks: vec![PathBuf::from(r"C:\Music\SongA.mp3")],
+            tracks,
         };
         save_playlist(&pl, Lang::Ko).expect("save m3u8");
         let loaded = load_playlist_file(&path, Lang::Ko).expect("load m3u8");

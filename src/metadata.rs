@@ -537,12 +537,7 @@ pub fn format_duration(secs: f64) -> String {
 }
 
 pub fn library_cache_path() -> PathBuf {
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        let dir = PathBuf::from(appdata).join(crate::APPDATA_DIR);
-        let _ = std::fs::create_dir_all(&dir);
-        return dir.join("library_cache.json");
-    }
-    PathBuf::from("rustmusic_cache.json")
+    crate::app_data_dir().join("library_cache.json")
 }
 
 /// Stream-parse the library cache, sending each batch of tracks as soon as it is
@@ -741,11 +736,7 @@ fn art_cache_file(path: &Path, size: u32) -> PathBuf {
     sz.hash(&mut h);
     mt.hash(&mut h);
     size.hash(&mut h);
-    let dir = match std::env::var("APPDATA") {
-        Ok(appdata) => PathBuf::from(appdata).join(crate::APPDATA_DIR),
-        Err(_) => PathBuf::from("."),
-    }
-    .join("art_cache");
+    let dir = crate::app_data_dir().join("art_cache");
     let _ = std::fs::create_dir_all(&dir);
     // JPEG for thumbnails (covers are opaque photos, ~5x smaller than PNG);
     // lossless PNG for original-resolution (size 0) loads.

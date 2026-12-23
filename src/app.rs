@@ -22,9 +22,11 @@ use crate::subtitles::{
 };
 use egui::{
     Align, Align2, Color32, ColorImage, CornerRadius, FontId, Id, Key, Layout, Pos2, Rect,
-    ResizeDirection, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, TextureHandle,
-    TextureOptions, Ui, Vec2, ViewportCommand,
+    ScrollArea, Sense, Stroke, StrokeKind, TextEdit, TextureHandle, TextureOptions, Ui, Vec2,
+    ViewportCommand,
 };
+#[cfg(not(target_os = "macos"))]
+use egui::ResizeDirection;
 use rand::Rng;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -212,6 +214,7 @@ enum SettingsTab {
 
 pub struct MusicPlayerApp {
     hwnd: Option<isize>,
+    macos_ns_view: Option<usize>,
     config: AppConfig,
     audio: AudioEngine,
     theme: Theme,
@@ -326,7 +329,11 @@ enum StartupMsg {
 }
 
 impl MusicPlayerApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, hwnd: Option<isize>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        hwnd: Option<isize>,
+        macos_ns_view: Option<usize>,
+    ) -> Self {
         let mut config = AppConfig::load();
         let dark_mode = match config.theme_mode {
             Some(ThemeMode::Dark) => true,
@@ -409,6 +416,7 @@ impl MusicPlayerApp {
 
         Self {
             hwnd,
+            macos_ns_view,
             config,
             audio,
             theme,
@@ -1667,7 +1675,7 @@ impl MusicPlayerApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::F)) {
+        if ctx.input(|i| (i.modifiers.command || i.modifiers.ctrl) && i.key_pressed(Key::F)) {
             self.focus_search_requested = true;
         }
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
@@ -1715,6 +1723,10 @@ impl MusicPlayerApp {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    fn handle_window_resize_edges(&self, _ctx: &egui::Context) {}
+
+    #[cfg(not(target_os = "macos"))]
     fn handle_window_resize_edges(&self, ctx: &egui::Context) {
         if ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
             return;
@@ -1763,35 +1775,41 @@ impl MusicPlayerApp {
 
         ui.painter().rect_filled(bar_rect, CornerRadius::ZERO, theme.bg_shell);
 
-        // 1. Rightmost: Standard Windows 11 Caption Controls (138px)
-        let caption_w = 46.0 * 3.0;
-        let caption_rect = Rect::from_min_max(
-            Pos2::new(bar_rect.right() - caption_w, bar_rect.top()),
-            bar_rect.max,
-        );
-        let mut cap_ui = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(caption_rect)
-                .layout(Layout::left_to_right(Align::Center)),
-        );
-        cap_ui.spacing_mut().item_spacing = Vec2::ZERO;
-        let (min_c, max_c, close_c) =
-            ui_kit::windows_caption_controls(&mut cap_ui, theme, is_maximized, 0, bar_h);
-        if min_c {
-            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
-        }
-        if max_c {
-            ctx.send_viewport_cmd(ViewportCommand::Maximized(!is_maximized));
-        }
-        if close_c {
-            self.config.save();
-            ctx.send_viewport_cmd(ViewportCommand::Close);
-        }
+        // 1. Rightmost: Standard Windows 11 Caption Controls (138px); omitted on macOS (native traffic lights on left)
+        let caption_left = if cfg!(target_os = "macos") {
+            bar_rect.right() - 16.0
+        } else {
+            let caption_w = 46.0 * 3.0;
+            let caption_rect = Rect::from_min_max(
+                Pos2::new(bar_rect.right() - caption_w, bar_rect.top()),
+                bar_rect.max,
+            );
+            let mut cap_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(caption_rect)
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            cap_ui.spacing_mut().item_spacing = Vec2::ZERO;
+            let (min_c, max_c, close_c) =
+                ui_kit::windows_caption_controls(&mut cap_ui, theme, is_maximized, 0, bar_h);
+            if min_c {
+                ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+            }
+            if max_c {
+                ctx.send_viewport_cmd(ViewportCommand::Maximized(!is_maximized));
+            }
+            if close_c {
+                self.config.save();
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+            caption_rect.left() - 8.0
+        };
 
         // 2. Left Brand Zone + Left/Right Panel Toggles
+        let left_inset = if cfg!(target_os = "macos") { 86.0 } else { 16.0 };
         let left_rect = Rect::from_min_max(
-            Pos2::new(bar_rect.left() + 16.0, bar_rect.top()),
-            Pos2::new(bar_rect.left() + 208.0, bar_rect.bottom()),
+            Pos2::new(bar_rect.left() + left_inset, bar_rect.top()),
+            Pos2::new(bar_rect.left() + left_inset + 192.0, bar_rect.bottom()),
         );
         let mut left_ui = ui.new_child(
             egui::UiBuilder::new()
@@ -1845,8 +1863,7 @@ impl MusicPlayerApp {
             self.config.save();
         }
 
-        // 3. Right edge of the search area: keep clear of the window caption.
-        let caption_left = caption_rect.left() - 8.0;
+        // 3. Right edge of the search area: keep clear of the window caption (already computed above).
 
         // 4. Exact Horizontally Centered Search Box
         let search_id = Id::new("music_search_input");
@@ -4496,9 +4513,7 @@ impl MusicPlayerApp {
             self.open_metadata_for_track(idx, edit);
         }
         if let Some(p) = reveal_path {
-            let _ = std::process::Command::new("explorer")
-                .args(["/select,", p.display().to_string().as_str()])
-                .spawn();
+            reveal_file_in_os(&p);
         }
     }
 
@@ -7953,6 +7968,10 @@ impl eframe::App for MusicPlayerApp {
         self.sync_album_art();
         self.handle_shortcuts(ctx);
         self.handle_window_resize_edges(ctx);
+        #[cfg(target_os = "macos")]
+        if let Some(v) = self.macos_ns_view {
+            crate::position_macos_traffic_lights(v, crate::TITLEBAR_HEIGHT);
+        }
 
         self.startup_frames += 1;
         if self.startup_frames <= 8 {
@@ -7988,7 +8007,7 @@ impl eframe::App for MusicPlayerApp {
 
         egui::CentralPanel::default().frame(panel_frame).show(ctx, |ui| {
             let screen = ctx.screen_rect();
-            let titlebar_h = 46.0;
+            let titlebar_h = crate::TITLEBAR_HEIGHT;
             let player_h = if self.now_playing_expanded { 0.0 } else { 84.0 };
 
             let titlebar_rect = Rect::from_min_max(
@@ -8254,6 +8273,28 @@ fn settings_slider_row(
         });
     });
     changed
+}
+
+fn reveal_file_in_os(path: &Path) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer")
+            .args(["/select,", path.display().to_string().as_str()])
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open")
+            .arg("-R")
+            .arg(path)
+            .spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(parent) = path.parent() {
+            let _ = std::process::Command::new("xdg-open").arg(parent).spawn();
+        }
+    }
 }
 
 fn open_folder_in_os(path: &Path) {

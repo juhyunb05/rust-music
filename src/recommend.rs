@@ -35,21 +35,31 @@ pub fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-/// Normalized identity for a path (matches the app's case-insensitive Windows handling).
+/// Normalized identity for a path (case-insensitive on Windows/macOS).
 pub fn path_key(path: &Path) -> String {
-    path.to_string_lossy()
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_lowercase()
+    #[cfg(target_os = "windows")]
+    {
+        path.to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_lowercase()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        path.to_string_lossy()
+            .trim_end_matches('/')
+            .to_lowercase()
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        path.to_string_lossy()
+            .trim_end_matches('/')
+            .to_string()
+    }
 }
 
 fn appdata_dir() -> PathBuf {
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        let dir = PathBuf::from(appdata).join(crate::APPDATA_DIR);
-        let _ = std::fs::create_dir_all(&dir);
-        return dir;
-    }
-    PathBuf::from(".")
+    crate::app_data_dir()
 }
 
 fn write_json_atomic(path: &Path, json: &str) {

@@ -149,12 +149,7 @@ impl Default for AppConfig {
 
 impl AppConfig {
     pub fn config_path() -> PathBuf {
-        if let Ok(appdata) = std::env::var("APPDATA") {
-            let dir = PathBuf::from(appdata).join(crate::APPDATA_DIR);
-            let _ = std::fs::create_dir_all(&dir);
-            return dir.join("config.json");
-        }
-        PathBuf::from("rustmusic_config.json")
+        crate::app_data_dir().join("config.json")
     }
 
     pub fn load() -> Self {

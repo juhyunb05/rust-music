@@ -17,9 +17,54 @@ use std::time::Instant;
 
 pub static PROC_START: OnceLock<Instant> = OnceLock::new();
 
-/// User data folder under %APPDATA%.
+/// User data folder:
+/// - Windows: `%APPDATA%\RustMusic`
+/// - macOS: `~/Library/Application Support/RustMusic`
+/// - Linux/other Unix: `$XDG_DATA_HOME/RustMusic` or `~/.local/share/RustMusic`
 pub const APPDATA_DIR: &str = "RustMusic";
 const LEGACY_APPDATA_DIR: &str = "NTMusicPlayer";
+
+fn user_data_base() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        return std::env::var_os("APPDATA").map(std::path::PathBuf::from);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return std::env::var_os("HOME")
+            .map(|h| std::path::PathBuf::from(h).join("Library").join("Application Support"));
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+            let p = std::path::PathBuf::from(xdg);
+            if p.is_absolute() {
+                return Some(p);
+            }
+        }
+        return std::env::var_os("HOME")
+            .map(|h| std::path::PathBuf::from(h).join(".local").join("share"));
+    }
+}
+
+/// Returns the app's persistent data directory, creating it if needed.
+pub fn app_data_dir() -> std::path::PathBuf {
+    let dir = match user_data_base() {
+        Some(base) => base.join(APPDATA_DIR),
+        None => std::path::PathBuf::from("."),
+    };
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+/// Returns the user's Music directory if the platform home variable is set.
+pub fn user_music_dir() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "windows")]
+    let home = std::env::var_os("USERPROFILE");
+    #[cfg(not(target_os = "windows"))]
+    let home = std::env::var_os("HOME");
+    home.map(|h| std::path::PathBuf::from(h).join("Music"))
+}
 
 fn migrate_legacy_dir(base: &std::path::Path) {
     let new_dir = base.join(APPDATA_DIR);
@@ -31,8 +76,8 @@ fn migrate_legacy_dir(base: &std::path::Path) {
 
 /// Move pre-rename data to the new location so existing config, cache and playlists survive.
 fn migrate_legacy_data() {
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        migrate_legacy_dir(&std::path::PathBuf::from(appdata));
+    if let Some(base) = user_data_base() {
+        migrate_legacy_dir(&base);
     }
     for (old, new) in [
         ("nt_music_player_config.json", "rustmusic_config.json"),
@@ -45,7 +90,7 @@ fn migrate_legacy_data() {
 }
 
 /// Startup instrumentation: writes timestamped lines to
-/// %APPDATA%\RustMusic\startup.log (rewritten each launch).
+/// `<app_data_dir>/startup.log` (rewritten each launch).
 pub fn slog(msg: &str) {
     use std::sync::Mutex;
     static LINES: Mutex<Option<Vec<String>>> = Mutex::new(None);
@@ -56,8 +101,9 @@ pub fn slog(msg: &str) {
     let buf = guard.get_or_insert_with(Vec::new);
     buf.push(line);
     let text = buf.join("\n");
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        let dir = std::path::PathBuf::from(appdata).join(APPDATA_DIR);
+    if let Some(base) = user_data_base() {
+        let dir = base.join(APPDATA_DIR);
+        let _ = std::fs::create_dir_all(&dir);
         if let Ok(mut f) = std::fs::OpenOptions::new()
             .create(true)
             .write(true)
@@ -331,6 +377,125 @@ fn extract_win32_hwnd(_cc: &eframe::CreationContext<'_>) -> Option<isize> {
     None
 }
 
+/// Height of the custom top title bar in points (shared with `app.rs`).
+pub const TITLEBAR_HEIGHT: f32 = 46.0;
+
+#[cfg(target_os = "macos")]
+pub fn extract_macos_ns_view(cc: &eframe::CreationContext<'_>) -> Option<usize> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    if let Ok(handle) = cc.window_handle() {
+        if let RawWindowHandle::AppKit(appkit) = handle.as_raw() {
+            return Some(appkit.ns_view.as_ptr() as usize);
+        }
+    }
+    None
+}
+
+/// Reposition macOS native traffic-light buttons so they are vertically centered
+/// in `titlebar_h` and the left-edge margin equals the top-edge margin.
+#[cfg(target_os = "macos")]
+pub fn position_macos_traffic_lights(ns_view_ptr: usize, titlebar_h: f32) {
+    use objc2_app_kit::{NSView, NSWindowButton};
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+    if ns_view_ptr == 0 {
+        return;
+    }
+
+    unsafe {
+        let view = &*(ns_view_ptr as *const NSView);
+        let Some(window) = view.window() else {
+            return;
+        };
+        // Skip fullscreen where macOS owns the auto-hiding menu/titlebar.
+        if window.styleMask().contains(objc2_app_kit::NSWindowStyleMask::FullScreen) {
+            return;
+        }
+        let Some(close_btn) = window.standardWindowButton(NSWindowButton::CloseButton) else {
+            return;
+        };
+        let Some(mini_btn) = window.standardWindowButton(NSWindowButton::MiniaturizeButton) else {
+            return;
+        };
+        let Some(zoom_btn) = window.standardWindowButton(NSWindowButton::ZoomButton) else {
+            return;
+        };
+
+        let Some(titlebar_view) = close_btn.superview() else {
+            return;
+        };
+        let Some(container_view) = titlebar_view.superview() else {
+            return;
+        };
+        let Some(root_view) = container_view.superview() else {
+            return;
+        };
+
+        let target_h = titlebar_h as f64;
+        let root_frame = root_view.frame();
+        let mut container_frame = container_view.frame();
+        let desired_container_y = if root_view.isFlipped() {
+            0.0
+        } else {
+            (root_frame.size.height - target_h).max(0.0)
+        };
+
+        if (container_frame.size.height - target_h).abs() > 0.5
+            || (container_frame.origin.y - desired_container_y).abs() > 0.5
+        {
+            container_frame.size.height = target_h;
+            container_frame.origin.y = desired_container_y;
+            container_view.setFrame(container_frame);
+        }
+
+        let mut tb_frame = titlebar_view.frame();
+        if (tb_frame.size.height - target_h).abs() > 0.5 || tb_frame.origin.y.abs() > 0.5 {
+            tb_frame.origin.y = 0.0;
+            tb_frame.size.height = target_h;
+            titlebar_view.setFrame(tb_frame);
+        }
+
+        let close_frame = close_btn.frame();
+        let mini_frame = mini_btn.frame();
+        let zoom_frame = zoom_btn.frame();
+        let btn_h = close_frame.size.height;
+
+        // Top margin == left margin, and vertically centered inside `titlebar_h`.
+        let margin = ((target_h - btn_h) / 2.0).max(0.0);
+        let target_y = if titlebar_view.isFlipped() {
+            margin
+        } else {
+            ((target_h - btn_h) / 2.0).max(0.0)
+        };
+
+        // Preserve AppKit's natural horizontal button spacing (typically 20pt).
+        let raw_step = mini_frame.origin.x - close_frame.origin.x;
+        let step = if raw_step > 1.0 && raw_step < 40.0 {
+            raw_step
+        } else {
+            20.0
+        };
+
+        let targets = [
+            (&close_btn, close_frame, margin),
+            (&mini_btn, mini_frame, margin + step),
+            (&zoom_btn, zoom_frame, margin + step * 2.0),
+        ];
+
+        for (btn, cur, tx) in targets {
+            if (cur.origin.x - tx).abs() > 0.5 || (cur.origin.y - target_y).abs() > 0.5 {
+                btn.setFrame(NSRect::new(
+                    NSPoint::new(tx, target_y),
+                    NSSize::new(cur.size.width, cur.size.height),
+                ));
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn position_macos_traffic_lights(_ns_view_ptr: usize, _titlebar_h: f32) {}
+
 fn load_window_icon() -> Option<Arc<egui::IconData>> {
     let img = image::load_from_memory(include_bytes!("../assets/icon.png"))
         .ok()?
@@ -354,8 +519,18 @@ fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Rust Music")
         .with_inner_size([1240.0, 780.0])
-        .with_min_inner_size([880.0, 560.0])
-        .with_decorations(false);
+        .with_min_inner_size([880.0, 560.0]);
+    #[cfg(target_os = "macos")]
+    {
+        viewport = viewport
+            .with_fullsize_content_view(true)
+            .with_titlebar_shown(false)
+            .with_title_shown(false);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        viewport = viewport.with_decorations(false);
+    }
     if let Some(icon) = load_window_icon() {
         viewport = viewport.with_icon(icon);
     }
@@ -374,13 +549,20 @@ fn main() -> eframe::Result<()> {
         Box::new(move |cc| {
             slog("run_native callback entered (window created)");
             let hwnd = extract_win32_hwnd(cc);
+            #[cfg(target_os = "macos")]
+            let macos_ns_view = extract_macos_ns_view(cc);
+            #[cfg(not(target_os = "macos"))]
+            let macos_ns_view: Option<usize> = None;
             let cfg = config::AppConfig::load();
             if let Some(h) = hwnd {
                 set_windows_window_border(h, cfg.dark_mode);
                 set_window_class_bg(h, cfg.dark_mode);
             }
+            if let Some(v) = macos_ns_view {
+                position_macos_traffic_lights(v, TITLEBAR_HEIGHT);
+            }
             load_app_fonts(&cc.egui_ctx);
-            let app = MusicPlayerApp::new(cc, hwnd);
+            let app = MusicPlayerApp::new(cc, hwnd, macos_ns_view);
             slog("app constructed");
             Ok(Box::new(app))
         }),

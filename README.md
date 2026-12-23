@@ -2,8 +2,8 @@
 
 Apple Music / Spotify 스타일의 모던한 경량 음악 플레이어입니다. 로컬 음악 라이브러리를 태그 기반으로 검색·재생하고, 실시간 가사와 온디바이스 추천을 지원합니다.
 
-- 실행 파일: `rustmusic.exe` (단일 파일, 별도 설치 불필요)
-- 플랫폼: Windows 10/11 (64비트)
+- 실행 파일: `rustmusic.exe` (Windows, 단일 파일) / `Rust Music.app` (macOS)
+- 플랫폼: Windows 10/11 (64비트), macOS 11+ (Apple Silicon / Intel)
 - UI 언어: 한국어, English, 日本語, 简体中文, Español, Deutsch, Français
 
 ## 주요 기능
@@ -53,7 +53,7 @@ Apple Music / Spotify 스타일의 모던한 경량 음악 플레이어입니다
 ### 재생목록
 - 재생목록 생성·삭제·곡 추가/제거
 - WPL / ZPL / M3U8 / M3U 가져오기
-- WMP 호환 위치(`%USERPROFILE%\Music\Playlists`)에 저장
+- WMP 호환 위치(Windows: `%USERPROFILE%\Music\Playlists`, macOS: `~/Music/Playlists`)에 저장
 
 ### 홈 화면 및 추천
 - 온디바이스 오디오 분석(BPM, 분위기 등)과 청취 기록을 기반으로 한 맞춤 추천
@@ -78,13 +78,16 @@ Apple Music / Spotify 스타일의 모던한 경량 음악 플레이어입니다
 | `Space` | 재생 / 일시정지 |
 | `←` / `→` | 5초 뒤로 / 앞으로 탐색 |
 | `↑` / `↓` | 볼륨 5% 조절 |
-| `Ctrl+F` | 검색창 포커스 |
+| `Ctrl+F` / `Cmd+F` | 검색창 포커스 |
 | `Esc` | 모달/편집기 닫기 |
 | `Enter` | 탭 싱크 모드에서 현재 시점 스탬프 |
 
 ## 데이터 저장 위치
 
-사용자 설정과 캐시는 `%APPDATA%\RustMusic\`에 저장됩니다.
+사용자 설정과 캐시는 아래 경로에 저장됩니다.
+- Windows: `%APPDATA%\RustMusic\`
+- macOS: `~/Library/Application Support/RustMusic/`
+- Linux/기타 Unix: `$XDG_DATA_HOME/RustMusic/` (또는 `~/.local/share/RustMusic/`)
 
 | 파일 | 내용 |
 |------|------|
@@ -93,14 +96,16 @@ Apple Music / Spotify 스타일의 모던한 경량 음악 플레이어입니다
 | `analysis_cache.json` | 오디오 분석 결과 (BPM, 분위기) |
 | `listening_history.json` | 청취 기록 |
 | `startup.log` | 최근 실행 로그 (문제 진단용, 매 실행 덮어씀) |
-| `Playlists\` | `%USERPROFILE%\Music\Playlists`가 없을 때의 재생목록 저장 위치 |
+| `Playlists\` | 기본 음악 폴더(`Music/Playlists`)를 찾을 수 없을 때의 재생목록 저장 위치 |
 
 - 백업/이전: 위 폴더를 복사하면 설정과 청취 기록이 그대로 유지됩니다.
-- 초기화: `%APPDATA%\RustMusic\` 폴더를 삭제하면 앱이 초기 상태로 시작합니다. (원본 음악 파일은 변경되지 않습니다.)
+- 초기화: 위 데이터 폴더를 삭제하면 앱이 초기 상태로 시작합니다. (원본 음악 파일은 변경되지 않습니다.)
 - 이전 이름(`NTMusicPlayer`)으로 저장된 설정과 캐시는 첫 실행 시 자동으로 마이그레이션됩니다.
-- 온라인 가사 캐시는 `%APPDATA%\RustMusic\lrc_cache\`에 저장됩니다.
+- 온라인 가사 캐시는 데이터 폴더 아래 `lrc_cache\`에 저장됩니다.
 
 ## 빌드 방법
+
+### Windows
 
 [Rust 툴체인](https://rustup.rs)이 설치된 Windows 환경에서:
 
@@ -113,9 +118,25 @@ cargo build --release
 - `build.rs`가 `assets/icon.ico`를 실행 파일 리소스에 자동 포함합니다.
 - 실행에 필요한 폰트와 아이콘은 바이너리에 포함되므로 별도 파일 배포가 필요 없습니다.
 
+### macOS
+
+[Rust 툴체인](https://rustup.rs)이 설치된 macOS 환경에서:
+
+```bash
+# 직접 실행
+cargo run --release
+
+# .app 번들 생성 (target/release/Rust Music.app)
+./scripts/bundle-macos.sh
+```
+
+- 번들에는 `assets/icon.icns`와 `Info.plist`가 자동 포함됩니다.
+- 설치하려면 생성된 `target/release/Rust Music.app`을 `/Applications`로 복사하세요.
+- macOS에서는 네이티브 신호등 창 버튼(닫기/최소화/확대)과 Finder 표시(`open -R`), `Cmd+F` 검색 단축키를 지원합니다.
+
 ### 테스트
 
-```powershell
+```bash
 cargo test
 ```
 
