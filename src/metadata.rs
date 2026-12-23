@@ -751,11 +751,13 @@ pub fn scan_directories_async(
         for (src, entry) in cloud_entries {
             if let Some(cached) = cache_map.get(&entry.virtual_path) {
                 let looks_broken = cached.duration_secs <= 0.0
+                    || cached.duration_secs > 18_000.0
                     || (entry.file_size > 200_000 && cached.duration_secs < 5.0)
                     || cached.title.contains("??")
                     || cached.artist.contains("??")
                     || cached.title.contains('\u{FFFD}')
-                    || cached.artist.contains('\u{FFFD}');
+                    || cached.artist.contains('\u{FFFD}')
+                    || (cached.title.contains(" - ") && cached.title.contains('_'));
                 if entry.file_size > 0 && entry.file_size == cached.file_size_bytes && !looks_broken
                 {
                     cached_hits.push(cached.clone());

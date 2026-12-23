@@ -1008,8 +1008,182 @@ fn flac_metadata_end(bytes: &[u8], include_pictures: bool) -> Option<u64> {
     }
 }
 
+/// Parse FLAC STREAMINFO (exact duration/rate/bits/channels) and VORBIS_COMMENT tags
+/// directly from a partial header buffer — works even when a huge PICTURE block is truncated!
+fn parse_flac_blocks_into_track(bytes: &[u8], track: &mut Track) -> bool {
+    if bytes.len() < 8 || &bytes[0..4] != b"fLaC" {
+        return false;
+    }
+    let mut pos: usize = 4;
+    let mut found_any = false;
+    while pos + 4 <= bytes.len() {
+        let hdr = bytes[pos];
+        let is_last = (hdr & 0x80) != 0;
+        let block_type = hdr & 0x7f;
+        let block_len = ((bytes[pos + 1] as usize) << 16)
+            | ((bytes[pos + 2] as usize) << 8)
+            | (bytes[pos + 3] as usize);
+        let data_start = pos + 4;
+        let data_end = data_start.saturating_add(block_len);
+        if data_end > bytes.len() {
+            break;
+        }
+        let data = &bytes[data_start..data_end];
+        if block_type == 0 && data.len() >= 18 {
+            // STREAMINFO
+            let sample_rate = ((data[10] as u32) << 12)
+                | ((data[11] as u32) << 4)
+                | ((data[12] as u32) >> 4);
+            let channels = ((data[12] >> 1) & 0x07) + 1;
+            let bps = (((data[12] & 0x01) << 4) | (data[13] >> 4)) + 1;
+            let total_samples = ((data[13] as u64 & 0x0f) << 32)
+                | ((data[14] as u64) << 24)
+                | ((data[15] as u64) << 16)
+                | ((data[16] as u64) << 8)
+                | (data[17] as u64);
+            if sample_rate > 0 {
+                track.sample_rate_hz = Some(sample_rate);
+                track.channels = Some(channels);
+                track.bit_depth = Some(bps);
+                if total_samples > 0 {
+                    track.duration_secs = total_samples as f64 / sample_rate as f64;
+                    if track.file_size_bytes > 0 {
+                        track.bitrate_kbps =
+                            Some(((track.file_size_bytes as f64 * 8.0) / track.duration_secs / 1000.0).round() as u32);
+                    }
+                }
+                found_any = true;
+            }
+        } else if block_type == 4 && data.len() >= 8 {
+            // VORBIS_COMMENT (little-endian lengths, UTF-8 KEY=VALUE)
+            let vendor_len = u32::from_le_bytes([data[0], data[1], data[2], data[3]]) as usize;
+            let mut cp = 4usize.saturating_add(vendor_len);
+            if cp + 4 <= data.len() {
+                let count =
+                    u32::from_le_bytes([data[cp], data[cp + 1], data[cp + 2], data[cp + 3]]) as usize;
+                cp += 4;
+                for _ in 0..count {
+                    if cp + 4 > data.len() {
+                        break;
+                    }
+                    let clen =
+                        u32::from_le_bytes([data[cp], data[cp + 1], data[cp + 2], data[cp + 3]]) as usize;
+                    cp += 4;
+                    if cp + clen > data.len() {
+                        break;
+                    }
+                    let entry_str = String::from_utf8_lossy(&data[cp..cp + clen]);
+                    cp += clen;
+                    if let Some((k, v)) = entry_str.split_once('=') {
+                        let key_u = k.trim().to_ascii_uppercase();
+                        let val = fix_korean_mojibake(v);
+                        if val.is_empty() {
+                            continue;
+                        }
+                        found_any = true;
+                        match key_u.as_str() {
+                            "TITLE" => track.title = val.clone(),
+                            "ARTIST" => track.artist = val.clone(),
+                            "ALBUM" => track.album = val.clone(),
+                            "ALBUMARTIST" | "ALBUM ARTIST" => track.album_artist = val.clone(),
+                            "GENRE" => track.genre = val.clone(),
+                            "DATE" | "YEAR" => {
+                                if track.year.is_none() {
+                                    track.year = val
+                                        .get(..4)
+                                        .and_then(|y| y.parse::<u32>().ok())
+                                        .or_else(|| val.parse::<u32>().ok());
+                                }
+                            }
+                            "TRACKNUMBER" | "TRACK" => {
+                                if track.track_number.is_none() {
+                                    track.track_number = val
+                                        .split('/')
+                                        .next()
+                                        .and_then(|n| n.trim().parse::<u32>().ok());
+                                }
+                            }
+                            "DISCNUMBER" | "DISC" => {
+                                if track.disc_number.is_none() {
+                                    track.disc_number = val
+                                        .split('/')
+                                        .next()
+                                        .and_then(|n| n.trim().parse::<u32>().ok());
+                                }
+                            }
+                            "COMPOSER" => track.composer = val.clone(),
+                            "COMMENT" | "DESCRIPTION" => track.comment = val.clone(),
+                            "LYRICS" | "UNSYNCEDLYRICS" => {
+                                if track.embedded_lyrics.is_none() {
+                                    track.searchable_lyrics = val.to_lowercase();
+                                    track.embedded_lyrics = Some(val.clone());
+                                }
+                            }
+                            _ => {}
+                        }
+                        track.all_tags.push((key_u, val));
+                    }
+                }
+            }
+        }
+        if is_last {
+            break;
+        }
+        pos = data_end;
+    }
+    found_any
+}
+
+/// Extract the first FLAC PICTURE image bytes directly from a header buffer.
+fn extract_flac_picture_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() < 8 || &bytes[0..4] != b"fLaC" {
+        return None;
+    }
+    let mut pos: usize = 4;
+    while pos + 4 <= bytes.len() {
+        let hdr = bytes[pos];
+        let is_last = (hdr & 0x80) != 0;
+        let block_type = hdr & 0x7f;
+        let block_len = ((bytes[pos + 1] as usize) << 16)
+            | ((bytes[pos + 2] as usize) << 8)
+            | (bytes[pos + 3] as usize);
+        let data_start = pos + 4;
+        let data_end = data_start.saturating_add(block_len);
+        if data_end > bytes.len() {
+            return None;
+        }
+        if block_type == 6 {
+            let d = &bytes[data_start..data_end];
+            if d.len() < 32 {
+                return None;
+            }
+            let mime_len = u32::from_be_bytes([d[4], d[5], d[6], d[7]]) as usize;
+            let p1 = 8usize.checked_add(mime_len)?;
+            if p1 + 4 > d.len() {
+                return None;
+            }
+            let desc_len = u32::from_be_bytes([d[p1], d[p1 + 1], d[p1 + 2], d[p1 + 3]]) as usize;
+            let p2 = p1.checked_add(4)?.checked_add(desc_len)?.checked_add(16)?;
+            if p2 + 4 > d.len() {
+                return None;
+            }
+            let img_len = u32::from_be_bytes([d[p2], d[p2 + 1], d[p2 + 2], d[p2 + 3]]) as usize;
+            let p3 = p2 + 4;
+            if p3 + img_len <= d.len() && img_len > 0 {
+                return Some(d[p3..p3 + img_len].to_vec());
+            }
+            return None;
+        }
+        if is_last {
+            break;
+        }
+        pos = data_end;
+    }
+    None
+}
+
 /// Smart header-aware HTTP Range fetch:
-/// grabs 64KB first, then if ID3v2 / FLAC metadata extends beyond 64KB
+/// grabs 128KB first, then if ID3v2 / FLAC metadata extends beyond 128KB
 /// (up to `MAX_HEADER_RANGE_BYTES`), fetches only the exact remaining bytes.
 fn fetch_header_bytes(
     client: &ureq::Agent,
@@ -1082,6 +1256,12 @@ pub fn fetch_cloud_cover_art_bytes(virtual_path: &Path) -> Option<Vec<u8>> {
     };
     let client = agent();
     let bytes = fetch_header_bytes(&client, &url, auth.as_deref(), 0, true)?;
+    // Fast direct FLAC PICTURE extractor works even if trailing blocks/audio were capped.
+    if bytes.len() >= 4 && &bytes[0..4] == b"fLaC" {
+        if let Some(pic) = extract_flac_picture_bytes(&bytes) {
+            return Some(pic);
+        }
+    }
     let mut probe = Probe::new(Cursor::new(bytes.as_slice()));
     if let Some(e) = ext.as_deref() {
         if let Some(ft) = lofty::file::FileType::from_ext(e) {
@@ -1184,8 +1364,17 @@ pub fn parse_cloud_track_metadata(
     };
 
     let client = agent();
-    let mut parsed = fetch_header_bytes(&client, &url, auth.as_deref(), entry.file_size, false)
-        .and_then(|bytes| try_parse_partial_tags(&bytes, ext.as_deref()));
+    let head_bytes = fetch_header_bytes(&client, &url, auth.as_deref(), entry.file_size, false);
+    // Direct FLAC parser reads STREAMINFO + VORBIS_COMMENT without downloading huge PICTURE blocks.
+    if let Some(ref bytes) = head_bytes {
+        if bytes.len() >= 4 && &bytes[0..4] == b"fLaC" && parse_flac_blocks_into_track(bytes, &mut track) {
+            track.rebuild_search_blob();
+            return track;
+        }
+    }
+    let mut parsed = head_bytes
+        .as_deref()
+        .and_then(|bytes| try_parse_partial_tags(bytes, ext.as_deref()));
 
     // Some files keep ID3v1/APEv2 tags at the tail; try reading tail if head had no tag.
     if parsed.as_ref().and_then(|p| p.primary_tag()).is_none()
