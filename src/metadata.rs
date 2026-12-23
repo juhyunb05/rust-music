@@ -662,6 +662,11 @@ pub fn scan_directories_async(
             };
             match res {
                 Ok(entries) => {
+                    crate::slog(&format!(
+                        "cloud [{}] listed {} audio files",
+                        src.name,
+                        entries.len()
+                    ));
                     for e in entries {
                         if seen.insert(e.virtual_path.clone()) {
                             cloud_entries.push((src.clone(), e));
@@ -669,6 +674,7 @@ pub fn scan_directories_async(
                     }
                 }
                 Err(msg) => {
+                    crate::slog(&format!("cloud [{}] error: {msg}", src.name));
                     let _ = tx.send(ScanMessage::CloudNotice(format!("[{}] {msg}", src.name)));
                 }
             }
@@ -780,16 +786,16 @@ pub fn scan_directories_async(
             });
         }
 
-        // Parse cloud tracks via HTTP Range (bounded parallelism to be gentle on servers)
+        // Parse cloud tracks via HTTP Range (keep-alive pooled across 12 workers)
         if !cloud_to_parse.is_empty() {
             let queue = Arc::new(Mutex::new(cloud_to_parse.into_iter()));
             std::thread::scope(|s| {
-                for _ in 0..4 {
+                for _ in 0..12 {
                     let q = Arc::clone(&queue);
                     let sc = Arc::clone(&scanned);
                     let tx_w = tx.clone();
                     s.spawn(move || {
-                        let mut batch: Vec<Track> = Vec::with_capacity(16);
+                        let mut batch: Vec<Track> = Vec::with_capacity(8);
                         loop {
                             let next = {
                                 let mut guard = q.lock().unwrap();
@@ -801,7 +807,7 @@ pub fn scan_directories_async(
                             let track = crate::cloud::parse_cloud_track_metadata(&src, &entry);
                             batch.push(track);
                             let done = sc.fetch_add(1, Ordering::Relaxed) + 1;
-                            if batch.len() >= 10 {
+                            if batch.len() >= 5 {
                                 let out = std::mem::take(&mut batch);
                                 if tx_w
                                     .send(ScanMessage::Batch {

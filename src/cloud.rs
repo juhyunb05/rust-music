@@ -10,10 +10,11 @@ use std::hash::{Hash, Hasher};
 use std::io::{Cursor, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const HEADER_RANGE_BYTES: u64 = 256 * 1024; // 256 KB
-const TAIL_RANGE_BYTES: u64 = 64 * 1024; // 64 KB
+const HEADER_RANGE_BYTES: u64 = 64 * 1024; // 64 KB (fast header scan)
+const TAIL_RANGE_BYTES: u64 = 32 * 1024; // 32 KB (ID3v1 / APEv2 fallback)
 const WEBDAV_PREFIX: &str = "webdav://";
 const GDRIVE_PREFIX: &str = "gdrive://";
 
@@ -341,11 +342,19 @@ fn normalize_url_for_dedup(url: &str) -> String {
     url.trim_end_matches('/').to_string()
 }
 
+/// Shared HTTP agent with connection pooling / keep-alive across worker threads.
 fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(10))
-        .timeout_read(Duration::from_secs(30))
-        .build()
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT
+        .get_or_init(|| {
+            ureq::AgentBuilder::new()
+                .timeout_connect(Duration::from_secs(10))
+                .timeout_read(Duration::from_secs(20))
+                .max_idle_connections(32)
+                .max_idle_connections_per_host(16)
+                .build()
+        })
+        .clone()
 }
 
 // ---------------------------------------------------------------------------

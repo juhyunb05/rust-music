@@ -701,8 +701,24 @@ impl MusicPlayerApp {
                         scanned,
                         total,
                     } => {
-                        // Accumulate scan results; the current list stays visible
-                        // until the scan finishes, then swaps in one step.
+                        // Stream cloud tracks into the visible list live so users
+                        // don't wait minutes before seeing anything.
+                        let has_cloud = batch.iter().any(|t| crate::cloud::is_cloud_path(&t.path));
+                        if has_cloud {
+                            let mut existing: HashSet<PathBuf> =
+                                self.tracks.iter().map(|t| t.path.clone()).collect();
+                            let mut added = false;
+                            for t in &batch {
+                                if existing.insert(t.path.clone()) {
+                                    self.tracks.push(t.clone());
+                                    added = true;
+                                }
+                            }
+                            if added {
+                                self.filtered_indices = (0..self.tracks.len()).collect();
+                                self.home_dirty = true;
+                            }
+                        }
                         self.scan_buffer.extend(batch);
                         self.scan_progress = (scanned, total);
                     }
