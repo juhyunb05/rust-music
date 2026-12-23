@@ -14,7 +14,8 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const HEADER_RANGE_BYTES: u64 = 128 * 1024; // 128 KB initial probe (fewer 2nd round-trips)
-const MAX_HEADER_RANGE_BYTES: u64 = 2 * 1024 * 1024; // 2 MB cap for ID3v2 / FLAC PICTURE blocks
+const MAX_HEADER_RANGE_BYTES: u64 = 4 * 1024 * 1024; // 4 MB cap for ID3v2 / FLAC PICTURE blocks
+const AUDIO_FRAME_PROBE_BYTES: u64 = 16 * 1024; // Trailing audio bytes after tag so lofty finds sync frames
 const TAIL_RANGE_BYTES: u64 = 32 * 1024; // 32 KB (ID3v1 / APEv2 fallback)
 
 /// In-memory snapshot of configured cloud sources so background album-art workers
@@ -1028,9 +1029,12 @@ fn fetch_header_bytes(
         .or_else(|| flac_metadata_end(&buf, include_pictures));
 
     if let Some(target_len) = desired_len {
-        let capped = target_len
+        // Include a small slice of audio frames past the tag so lofty's MPEG/FLAC
+        // parsers can validate sync headers instead of failing at exact EOF.
+        let with_audio = target_len.saturating_add(AUDIO_FRAME_PROBE_BYTES);
+        let capped = with_audio
             .min(MAX_HEADER_RANGE_BYTES)
-            .min(if file_size > 0 { file_size } else { target_len });
+            .min(if file_size > 0 { file_size } else { with_audio });
         if capped > buf.len() as u64 {
             if let Some(rest) = fetch_range_bytes(client, url, auth, buf.len() as u64, capped - 1) {
                 buf.extend_from_slice(&rest);
@@ -1210,44 +1214,37 @@ pub fn parse_cloud_track_metadata(
         track.channels = props.channels();
 
         if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
-            if let Some(v) = tag.title() {
-                let s = fix_korean_mojibake(&v);
-                if !s.is_empty() {
-                    track.title = s;
+            let clean_tag = |raw: &str| -> Option<String> {
+                let s = fix_korean_mojibake(raw);
+                if s.is_empty() || s.contains("??") || s.contains('\u{FFFD}') {
+                    None
+                } else {
+                    Some(s)
                 }
+            };
+            if let Some(s) = tag.title().as_deref().and_then(clean_tag) {
+                track.title = s;
             }
-            if let Some(v) = tag.artist() {
-                let s = fix_korean_mojibake(&v);
-                if !s.is_empty() {
-                    track.artist = s;
-                }
+            if let Some(s) = tag.artist().as_deref().and_then(clean_tag) {
+                track.artist = s;
             }
-            if let Some(v) = tag.album() {
-                let s = fix_korean_mojibake(&v);
-                if !s.is_empty() {
-                    track.album = s;
-                }
+            if let Some(s) = tag.album().as_deref().and_then(clean_tag) {
+                track.album = s;
             }
-            if let Some(v) = tag.get_string(&ItemKey::AlbumArtist) {
-                let s = fix_korean_mojibake(v);
-                if !s.is_empty() {
-                    track.album_artist = s;
-                }
+            if let Some(s) = tag.get_string(&ItemKey::AlbumArtist).and_then(clean_tag) {
+                track.album_artist = s;
             }
-            if let Some(v) = tag.genre() {
-                let s = fix_korean_mojibake(&v);
-                if !s.is_empty() {
-                    track.genre = s;
-                }
+            if let Some(s) = tag.genre().as_deref().and_then(clean_tag) {
+                track.genre = s;
             }
             track.year = tag.year();
             track.track_number = tag.track();
             track.disc_number = tag.disk();
-            if let Some(v) = tag.get_string(&ItemKey::Composer) {
-                track.composer = fix_korean_mojibake(v);
+            if let Some(s) = tag.get_string(&ItemKey::Composer).and_then(clean_tag) {
+                track.composer = s;
             }
-            if let Some(v) = tag.comment() {
-                track.comment = fix_korean_mojibake(&v);
+            if let Some(s) = tag.comment().as_deref().and_then(clean_tag) {
+                track.comment = s;
             }
             if let Some(v) = tag.get_string(&ItemKey::Lyrics) {
                 let s = fix_korean_mojibake(v);

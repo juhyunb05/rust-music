@@ -693,6 +693,7 @@ impl MusicPlayerApp {
 
     fn poll_scan(&mut self) {
         let mut scan_finished = false;
+        let mut live_changed = false;
         let mut notices: Vec<String> = Vec::new();
         let mut token_updates: Vec<(String, String, u64)> = Vec::new();
         if let Some(ref rx) = self.scan_rx {
@@ -704,16 +705,11 @@ impl MusicPlayerApp {
                     ScanMessage::CloudStubs { tracks: stubs } => {
                         let mut existing: HashSet<PathBuf> =
                             self.tracks.iter().map(|t| t.path.clone()).collect();
-                        let mut added = false;
                         for t in stubs {
                             if existing.insert(t.path.clone()) {
                                 self.tracks.push(t);
-                                added = true;
+                                live_changed = true;
                             }
-                        }
-                        if added {
-                            self.filtered_indices = (0..self.tracks.len()).collect();
-                            self.home_dirty = true;
                         }
                     }
                     ScanMessage::Batch {
@@ -730,21 +726,16 @@ impl MusicPlayerApp {
                                 .enumerate()
                                 .map(|(i, t)| (t.path.clone(), i))
                                 .collect();
-                            let mut changed = false;
                             for t in &batch {
                                 if let Some(&idx) = pos_map.get(&t.path) {
                                     self.tracks[idx] = t.clone();
-                                    changed = true;
+                                    live_changed = true;
                                 } else {
                                     let idx = self.tracks.len();
                                     pos_map.insert(t.path.clone(), idx);
                                     self.tracks.push(t.clone());
-                                    changed = true;
+                                    live_changed = true;
                                 }
-                            }
-                            if changed {
-                                self.filtered_indices = (0..self.tracks.len()).collect();
-                                self.home_dirty = true;
                             }
                         }
                         self.scan_buffer.extend(batch);
@@ -770,6 +761,10 @@ impl MusicPlayerApp {
                     }
                 }
             }
+        }
+        if live_changed && !scan_finished {
+            self.home_dirty = true;
+            self.rebuild_filter();
         }
         if !token_updates.is_empty() {
             for (sid, tok, exp) in token_updates {
