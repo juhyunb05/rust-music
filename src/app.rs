@@ -389,6 +389,7 @@ impl MusicPlayerApp {
             install_media_key_hook(h, cc.egui_ctx.clone());
         }
         let load_tracks = !config.directories.is_empty() || !config.cloud_sources.is_empty();
+        crate::cloud::set_active_sources(&config.cloud_sources);
         let pending_startup_scan = load_tracks && config.scan_on_startup;
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
@@ -678,6 +679,7 @@ impl MusicPlayerApp {
         self.is_scanning = true;
         self.scan_progress = (0, 0);
         let existing = self.tracks.clone();
+        crate::cloud::set_active_sources(&self.config.cloud_sources);
         scan_directories_async(
             self.config.directories.clone(),
             self.config.cloud_sources.clone(),
@@ -747,6 +749,7 @@ impl MusicPlayerApp {
                 }
             }
             self.config.save();
+            crate::cloud::set_active_sources(&self.config.cloud_sources);
         }
         for n in notices {
             self.show_toast(n);
@@ -2111,6 +2114,7 @@ impl MusicPlayerApp {
         {
             self.config.show_sidebar_panel = !self.config.show_sidebar_panel;
             self.config.save();
+            crate::cloud::set_active_sources(&self.config.cloud_sources);
         }
         if ui_kit::icon_button(
             &mut left_ui,
@@ -2125,6 +2129,7 @@ impl MusicPlayerApp {
         {
             self.config.show_subtitle_panel = !self.config.show_subtitle_panel;
             self.config.save();
+            crate::cloud::set_active_sources(&self.config.cloud_sources);
         }
 
         // 3. Right edge of the search area: keep clear of the window caption (already computed above).
@@ -6741,6 +6746,7 @@ impl MusicPlayerApp {
         {
             self.config.shuffle = !self.config.shuffle;
             self.config.save();
+            crate::cloud::set_active_sources(&self.config.cloud_sources);
         }
 
         if ui_kit::transport_button(ui, theme, Icon::Prev, false, false, size)
@@ -6796,6 +6802,7 @@ impl MusicPlayerApp {
                 RepeatMode::One => RepeatMode::Off,
             };
             self.config.save();
+            crate::cloud::set_active_sources(&self.config.cloud_sources);
         }
     }
 

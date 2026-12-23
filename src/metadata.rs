@@ -861,13 +861,6 @@ fn art_cache_file(path: &Path, size: u32) -> PathBuf {
 /// `target_size == 0` returns the original resolution (for the expanded view).
 /// Results are cached on disk so repeat loads skip re-parsing the audio file.
 pub fn load_album_art_rgba(path: &Path, target_size: u32) -> Option<(usize, usize, Vec<u8>)> {
-    if crate::cloud::is_cloud_path(path) {
-        let temp = crate::cloud::temp_file_for(path);
-        if !temp.exists() {
-            return None;
-        }
-        return load_album_art_rgba(&temp, target_size);
-    }
     let cache_file = art_cache_file(path, target_size);
     if let Ok(bytes) = std::fs::read(&cache_file) {
         if let Ok(img) = image::load_from_memory(&bytes) {
@@ -876,25 +869,34 @@ pub fn load_album_art_rgba(path: &Path, target_size: u32) -> Option<(usize, usiz
             return Some((w as usize, h as usize, rgba.into_raw()));
         }
     }
-    // Never trigger an OS cloud download just to render an uncached thumbnail.
-    if crate::cloud::is_deferred_local_file(path) {
-        return None;
-    }
 
     let mut raw_bytes: Option<Vec<u8>> = None;
 
-    // 1. Try embedded cover art from audio file tags
-    let parse_opts = ParseOptions::new()
-        .read_cover_art(true)
-        .parsing_mode(ParsingMode::Relaxed);
-    if let Ok(probe) = Probe::open(path) {
-        if let Ok(tagged) = probe.options(parse_opts).read() {
-            if let Some(pic) = tagged
-                .primary_tag()
-                .and_then(|t| t.pictures().first())
-                .or_else(|| tagged.tags().iter().find_map(|t| t.pictures().first()))
-            {
-                raw_bytes = Some(pic.data().to_vec());
+    if crate::cloud::is_cloud_path(path) {
+        let temp = crate::cloud::temp_file_for(path);
+        if temp.exists() {
+            return load_album_art_rgba(&temp, target_size);
+        }
+        raw_bytes = crate::cloud::fetch_cloud_cover_art_bytes(path);
+    } else {
+        // Never trigger an OS cloud download just to render an uncached thumbnail.
+        if crate::cloud::is_deferred_local_file(path) {
+            return None;
+        }
+
+        // 1. Try embedded cover art from audio file tags
+        let parse_opts = ParseOptions::new()
+            .read_cover_art(true)
+            .parsing_mode(ParsingMode::Relaxed);
+        if let Ok(probe) = Probe::open(path) {
+            if let Ok(tagged) = probe.options(parse_opts).read() {
+                if let Some(pic) = tagged
+                    .primary_tag()
+                    .and_then(|t| t.pictures().first())
+                    .or_else(|| tagged.tags().iter().find_map(|t| t.pictures().first()))
+                {
+                    raw_bytes = Some(pic.data().to_vec());
+                }
             }
         }
     }

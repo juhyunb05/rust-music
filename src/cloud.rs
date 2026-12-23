@@ -10,11 +10,32 @@ use std::hash::{Hash, Hasher};
 use std::io::{Cursor, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const HEADER_RANGE_BYTES: u64 = 64 * 1024; // 64 KB (fast header scan)
+const HEADER_RANGE_BYTES: u64 = 64 * 1024; // 64 KB initial probe
+const MAX_HEADER_RANGE_BYTES: u64 = 2 * 1024 * 1024; // 2 MB cap for ID3v2 / FLAC PICTURE blocks
 const TAIL_RANGE_BYTES: u64 = 32 * 1024; // 32 KB (ID3v1 / APEv2 fallback)
+
+/// In-memory snapshot of configured cloud sources so background album-art workers
+/// can fetch embedded cover art via HTTP Range without threading AppConfig everywhere.
+fn active_sources_store() -> &'static Mutex<Vec<CloudSourceConfig>> {
+    static STORE: OnceLock<Mutex<Vec<CloudSourceConfig>>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+pub fn set_active_sources(sources: &[CloudSourceConfig]) {
+    if let Ok(mut guard) = active_sources_store().lock() {
+        *guard = sources.to_vec();
+    }
+}
+
+fn get_active_source(source_id: &str) -> Option<CloudSourceConfig> {
+    active_sources_store()
+        .lock()
+        .ok()
+        .and_then(|g| g.iter().find(|s| s.id == source_id).cloned())
+}
 const WEBDAV_PREFIX: &str = "webdav://";
 const GDRIVE_PREFIX: &str = "gdrive://";
 
@@ -871,6 +892,171 @@ fn format_from_filename(filename: &str) -> String {
         .unwrap_or_else(|| "AUDIO".to_string())
 }
 
+/// Repair legacy Korean CP949/EUC-KR bytes that were mis-decoded as Latin-1
+/// (common in ID3v1 / old ID3v2 frames). Leaves valid Unicode / Hangul untouched.
+pub fn fix_korean_mojibake(s: &str) -> String {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let has_high_latin = trimmed.chars().any(|c| ('\u{0080}'..='\u{00FF}').contains(&c));
+    let all_latin1 = trimmed.chars().all(|c| (c as u32) <= 0xFF);
+    if has_high_latin && all_latin1 {
+        let raw: Vec<u8> = trimmed.chars().map(|c| c as u8).collect();
+        let (decoded, _, had_errors) = encoding_rs::EUC_KR.decode(&raw);
+        if !had_errors && decoded.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)) {
+            return decoded.into_owned();
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Compute total ID3v2 tag length (header + payload) if `bytes` starts with `ID3`.
+fn id3v2_total_len(bytes: &[u8]) -> Option<u64> {
+    if bytes.len() < 10 || &bytes[0..3] != b"ID3" {
+        return None;
+    }
+    let synchsafe = ((bytes[6] as u64 & 0x7f) << 21)
+        | ((bytes[7] as u64 & 0x7f) << 14)
+        | ((bytes[8] as u64 & 0x7f) << 7)
+        | (bytes[9] as u64 & 0x7f);
+    let footer = if (bytes[5] & 0x10) != 0 { 10 } else { 0 };
+    Some(10 + synchsafe + footer)
+}
+
+/// Compute the end offset of FLAC metadata blocks from the initial header bytes.
+/// When `include_pictures` is false, stops as soon as STREAMINFO + VORBIS_COMMENT are covered.
+fn flac_metadata_end(bytes: &[u8], include_pictures: bool) -> Option<u64> {
+    if bytes.len() < 8 || &bytes[0..4] != b"fLaC" {
+        return None;
+    }
+    let mut pos: usize = 4;
+    let mut needed_end: u64 = 4;
+    loop {
+        if pos + 4 > bytes.len() {
+            return Some(needed_end);
+        }
+        let hdr = bytes[pos];
+        let is_last = (hdr & 0x80) != 0;
+        let block_type = hdr & 0x7f;
+        let block_len = ((bytes[pos + 1] as usize) << 16)
+            | ((bytes[pos + 2] as usize) << 8)
+            | (bytes[pos + 3] as usize);
+        let block_end = (pos + 4 + block_len) as u64;
+        if include_pictures || block_type != 6 {
+            needed_end = needed_end.max(block_end);
+        }
+        if is_last {
+            return Some(if include_pictures { block_end } else { needed_end });
+        }
+        pos = block_end as usize;
+        if pos > bytes.len() {
+            // Current block extends past buffer; request up to end of it if wanted.
+            return Some(if include_pictures || block_type != 6 {
+                block_end
+            } else {
+                needed_end
+            });
+        }
+    }
+}
+
+/// Smart header-aware HTTP Range fetch:
+/// grabs 64KB first, then if ID3v2 / FLAC metadata extends beyond 64KB
+/// (up to `MAX_HEADER_RANGE_BYTES`), fetches only the exact remaining bytes.
+fn fetch_header_bytes(
+    client: &ureq::Agent,
+    url: &str,
+    auth: Option<&str>,
+    file_size: u64,
+    include_pictures: bool,
+) -> Option<Vec<u8>> {
+    let head_end = if file_size > 0 {
+        file_size.saturating_sub(1).min(HEADER_RANGE_BYTES - 1)
+    } else {
+        HEADER_RANGE_BYTES - 1
+    };
+    let mut buf = fetch_range_bytes(client, url, auth, 0, head_end)?;
+
+    let desired_len = id3v2_total_len(&buf)
+        .or_else(|| flac_metadata_end(&buf, include_pictures));
+
+    if let Some(target_len) = desired_len {
+        let capped = target_len
+            .min(MAX_HEADER_RANGE_BYTES)
+            .min(if file_size > 0 { file_size } else { target_len });
+        if capped > buf.len() as u64 {
+            if let Some(rest) = fetch_range_bytes(client, url, auth, buf.len() as u64, capped - 1) {
+                buf.extend_from_slice(&rest);
+            }
+        }
+    }
+    Some(buf)
+}
+
+/// Fetch embedded cover art bytes directly from a cloud track via HTTP Range
+/// without downloading the full audio file.
+pub fn fetch_cloud_cover_art_bytes(virtual_path: &Path) -> Option<Vec<u8>> {
+    let parsed = parse_cloud_path(virtual_path)?;
+    let (source_id, url, ext) = match parsed {
+        CloudPathRef::WebDav { source_id, url_path } => {
+            let ext = Path::new(&url_path)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase());
+            (source_id, url_path, ext)
+        }
+        CloudPathRef::GoogleDrive {
+            source_id,
+            file_id,
+            filename,
+        } => {
+            let ext = Path::new(&filename)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase());
+            (
+                source_id,
+                format!("https://www.googleapis.com/drive/v3/files/{file_id}?alt=media"),
+                ext,
+            )
+        }
+    };
+    let mut source = get_active_source(&source_id)?;
+    let auth = match source.kind {
+        CloudSourceKind::WebDav => webdav_auth_header(&source),
+        CloudSourceKind::GoogleDrive => {
+            let token = ensure_gdrive_access_token(&mut source).ok()?;
+            Some(format!("Bearer {token}"))
+        }
+    };
+    let client = agent();
+    let bytes = fetch_header_bytes(&client, &url, auth.as_deref(), 0, true)?;
+    let mut probe = Probe::new(Cursor::new(bytes.as_slice()));
+    if let Some(e) = ext.as_deref() {
+        if let Some(ft) = lofty::file::FileType::from_ext(e) {
+            probe = probe.set_file_type(ft);
+        } else {
+            probe = probe.guess_file_type().ok()?;
+        }
+    } else {
+        probe = probe.guess_file_type().ok()?;
+    }
+    let tagged = probe
+        .options(
+            ParseOptions::new()
+                .read_cover_art(true)
+                .parsing_mode(lofty::config::ParsingMode::Relaxed),
+        )
+        .read()
+        .ok()?;
+    tagged
+        .primary_tag()
+        .and_then(|t| t.pictures().first())
+        .or_else(|| tagged.tags().iter().find_map(|t| t.pictures().first()))
+        .map(|pic| pic.data().to_vec())
+}
+
 fn try_parse_partial_tags(bytes: &[u8], file_ext: Option<&str>) -> Option<lofty::file::TaggedFile> {
     let cursor = Cursor::new(bytes);
     let mut probe = Probe::new(cursor);
@@ -884,7 +1070,11 @@ fn try_parse_partial_tags(bytes: &[u8], file_ext: Option<&str>) -> Option<lofty:
         probe = probe.guess_file_type().ok()?;
     }
     probe
-        .options(ParseOptions::new().read_cover_art(false))
+        .options(
+            ParseOptions::new()
+                .read_cover_art(false)
+                .parsing_mode(lofty::config::ParsingMode::Relaxed),
+        )
         .read()
         .ok()
 }
@@ -944,13 +1134,7 @@ pub fn parse_cloud_track_metadata(
     };
 
     let client = agent();
-    let head_end = if entry.file_size > 0 {
-        entry.file_size.saturating_sub(1).min(HEADER_RANGE_BYTES - 1)
-    } else {
-        HEADER_RANGE_BYTES - 1
-    };
-
-    let mut parsed = fetch_range_bytes(&client, &url, auth.as_deref(), 0, head_end)
+    let mut parsed = fetch_header_bytes(&client, &url, auth.as_deref(), entry.file_size, false)
         .and_then(|bytes| try_parse_partial_tags(&bytes, ext.as_deref()));
 
     // Some files keep ID3v1/APEv2 tags at the tail; try reading tail if head had no tag.
@@ -981,41 +1165,48 @@ pub fn parse_cloud_track_metadata(
 
         if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
             if let Some(v) = tag.title() {
-                if !v.trim().is_empty() {
-                    track.title = v.trim().to_string();
+                let s = fix_korean_mojibake(&v);
+                if !s.is_empty() {
+                    track.title = s;
                 }
             }
             if let Some(v) = tag.artist() {
-                if !v.trim().is_empty() {
-                    track.artist = v.trim().to_string();
+                let s = fix_korean_mojibake(&v);
+                if !s.is_empty() {
+                    track.artist = s;
                 }
             }
             if let Some(v) = tag.album() {
-                if !v.trim().is_empty() {
-                    track.album = v.trim().to_string();
+                let s = fix_korean_mojibake(&v);
+                if !s.is_empty() {
+                    track.album = s;
                 }
             }
             if let Some(v) = tag.get_string(&ItemKey::AlbumArtist) {
-                if !v.trim().is_empty() {
-                    track.album_artist = v.trim().to_string();
+                let s = fix_korean_mojibake(v);
+                if !s.is_empty() {
+                    track.album_artist = s;
                 }
             }
             if let Some(v) = tag.genre() {
-                track.genre = v.trim().to_string();
+                let s = fix_korean_mojibake(&v);
+                if !s.is_empty() {
+                    track.genre = s;
+                }
             }
             track.year = tag.year();
             track.track_number = tag.track();
             track.disc_number = tag.disk();
             if let Some(v) = tag.get_string(&ItemKey::Composer) {
-                track.composer = v.trim().to_string();
+                track.composer = fix_korean_mojibake(v);
             }
             if let Some(v) = tag.comment() {
-                track.comment = v.trim().to_string();
+                track.comment = fix_korean_mojibake(&v);
             }
             if let Some(v) = tag.get_string(&ItemKey::Lyrics) {
-                let s = v.trim();
+                let s = fix_korean_mojibake(v);
                 if !s.is_empty() {
-                    track.embedded_lyrics = Some(s.to_string());
+                    track.embedded_lyrics = Some(s.clone());
                     track.searchable_lyrics = s.to_lowercase();
                 }
             }
@@ -1023,7 +1214,7 @@ pub fn parse_cloud_track_metadata(
                 if let Some(val) = item.value().text() {
                     track
                         .all_tags
-                        .push((format!("{:?}", item.key()), val.to_string()));
+                        .push((format!("{:?}", item.key()), fix_korean_mojibake(val)));
                 }
             }
         }
@@ -1185,5 +1376,29 @@ mod tests {
         assert_eq!(t.album, "LILAC");
         assert_eq!(t.format, "FLAC");
         assert_eq!(t.duration_secs, 0.0);
+    }
+
+    #[test]
+    fn fixes_latin1_misdecoded_korean_cp949() {
+        // "아이유" encoded in EUC-KR/CP949 bytes mis-interpreted as Latin-1 chars
+        let (bytes, _, _) = encoding_rs::EUC_KR.encode("아이유");
+        let mojibake: String = bytes.iter().map(|&b| b as char).collect();
+        assert_eq!(fix_korean_mojibake(&mojibake), "아이유");
+        // Valid UTF-8 Hangul stays untouched
+        assert_eq!(fix_korean_mojibake("라일락"), "라일락");
+    }
+
+    #[test]
+    fn parses_id3v2_synchsafe_length() {
+        let mut hdr = [0u8; 10];
+        hdr[0..3].copy_from_slice(b"ID3");
+        hdr[3] = 4;
+        // 510933 = 0x1F << 14 | 0x17 << 7 | 0x55
+        let sz: u32 = 510_933;
+        hdr[6] = ((sz >> 21) & 0x7f) as u8;
+        hdr[7] = ((sz >> 14) & 0x7f) as u8;
+        hdr[8] = ((sz >> 7) & 0x7f) as u8;
+        hdr[9] = (sz & 0x7f) as u8;
+        assert_eq!(id3v2_total_len(&hdr), Some(510_943));
     }
 }
