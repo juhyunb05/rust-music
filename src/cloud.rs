@@ -1192,8 +1192,52 @@ fn extract_flac_picture_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
+/// Compute the end offset of the MP4/M4A `moov` atom when it appears before `mdat`
+/// (faststart / typical Apple Music & iTunes M4A layout).
+fn mp4_moov_end(bytes: &[u8]) -> Option<u64> {
+    if bytes.len() < 12 || &bytes[4..8] != b"ftyp" {
+        return None;
+    }
+    let mut pos: usize = 0;
+    while pos + 8 <= bytes.len() {
+        let len32 =
+            u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]) as u64;
+        let box_type = &bytes[pos + 4..pos + 8];
+        let box_len = if len32 == 1 {
+            if pos + 16 > bytes.len() {
+                return None;
+            }
+            u64::from_be_bytes([
+                bytes[pos + 8],
+                bytes[pos + 9],
+                bytes[pos + 10],
+                bytes[pos + 11],
+                bytes[pos + 12],
+                bytes[pos + 13],
+                bytes[pos + 14],
+                bytes[pos + 15],
+            ])
+        } else {
+            len32
+        };
+        if box_len < 8 {
+            return None;
+        }
+        let end = (pos as u64).saturating_add(box_len);
+        if box_type == b"moov" {
+            return Some(end);
+        }
+        if box_type == b"mdat" {
+            // `moov` is past `mdat` (at end of file); handled by tail fallback.
+            return None;
+        }
+        pos = end as usize;
+    }
+    None
+}
+
 /// Smart header-aware HTTP Range fetch:
-/// grabs 128KB first, then if ID3v2 / FLAC metadata extends beyond 128KB
+/// grabs 128KB first, then if ID3v2 / FLAC / MP4 `moov` extends beyond 128KB
 /// (up to `MAX_HEADER_RANGE_BYTES`), fetches only the exact remaining bytes.
 fn fetch_header_bytes(
     client: &ureq::Agent,
@@ -1210,7 +1254,8 @@ fn fetch_header_bytes(
     let mut buf = fetch_range_bytes(client, url, auth, 0, head_end)?;
 
     let desired_len = id3v2_total_len(&buf)
-        .or_else(|| flac_metadata_end(&buf, include_pictures));
+        .or_else(|| flac_metadata_end(&buf, include_pictures))
+        .or_else(|| mp4_moov_end(&buf));
 
     if let Some(target_len) = desired_len {
         // Include a small slice of audio frames past the tag so lofty's MPEG/FLAC
@@ -1771,5 +1816,17 @@ mod tests {
         hdr[8] = ((sz >> 7) & 0x7f) as u8;
         hdr[9] = (sz & 0x7f) as u8;
         assert_eq!(id3v2_total_len(&hdr), Some(510_943));
+    }
+
+    #[test]
+    fn parses_mp4_moov_end() {
+        let mut mp4 = Vec::new();
+        mp4.extend_from_slice(&32u32.to_be_bytes());
+        mp4.extend_from_slice(b"ftyp");
+        mp4.extend_from_slice(&[0u8; 24]);
+        mp4.extend_from_slice(&199_089u32.to_be_bytes());
+        mp4.extend_from_slice(b"moov");
+        mp4.extend_from_slice(&[0u8; 8]);
+        assert_eq!(mp4_moov_end(&mp4), Some(199_121));
     }
 }

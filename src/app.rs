@@ -251,6 +251,7 @@ pub struct MusicPlayerApp {
     art_cache: HashMap<PathBuf, Option<TextureHandle>>,
     art_pending: HashSet<PathBuf>,
     art_req_tx: Sender<(PathBuf, u32)>,
+    art_res_tx: Sender<(PathBuf, u32, Option<(usize, usize, Vec<u8>)>)>,
     art_res_rx: Receiver<(PathBuf, u32, Option<(usize, usize, Vec<u8>)>)>,
 
     // Seek bar state
@@ -468,6 +469,7 @@ impl MusicPlayerApp {
             art_cache: HashMap::new(),
             art_pending: HashSet::new(),
             art_req_tx,
+            art_res_tx,
             art_res_rx,
             is_seeking: false,
             seek_preview_secs: 0.0,
@@ -1799,9 +1801,14 @@ impl MusicPlayerApp {
             self.album_art = None;
             self.album_art_full = None;
             self.album_art_full_path = None;
-            // Load off the UI thread; poll_art_thumbs applies the result.
+            // Load off the UI thread with high priority so the now-playing cover
+            // never waits behind dozens of queued cloud thumbnail requests.
             if let Some(path) = current_path {
-                let _ = self.art_req_tx.send((path, 512));
+                let rtx = self.art_res_tx.clone();
+                std::thread::spawn(move || {
+                    let rgba = load_album_art_rgba(&path, 512);
+                    let _ = rtx.send((path, 512, rgba));
+                });
             }
         }
         // The expanded view shows original-resolution art; request it lazily
@@ -1811,7 +1818,12 @@ impl MusicPlayerApp {
             if let Some(ref path) = self.album_art_path {
                 if self.album_art_full_path.as_ref() != Some(path) {
                     self.album_art_full_path = Some(path.clone());
-                    let _ = self.art_req_tx.send((path.clone(), 0));
+                    let rtx = self.art_res_tx.clone();
+                    let path_clone = path.clone();
+                    std::thread::spawn(move || {
+                        let rgba = load_album_art_rgba(&path_clone, 0);
+                        let _ = rtx.send((path_clone, 0, rgba));
+                    });
                 }
             }
         }
@@ -6525,11 +6537,16 @@ impl MusicPlayerApp {
         left_ui.add_space(((left_inner.height() - art_size - fixed_h) * 0.30).max(0.0));
         left_ui.vertical_centered(|ui| {
             let (art_rect, _) = ui.allocate_exact_size(Vec2::splat(art_size), Sense::hover());
-            // Prefer the original-resolution cover; fall back to the 512px one.
+            // Prefer the original-resolution cover; fall back to 512px, then cached thumbnail.
             let art = self
                 .album_art_full
                 .as_ref()
-                .or(self.album_art.as_ref());
+                .or(self.album_art.as_ref())
+                .or_else(|| {
+                    self.album_art_path
+                        .as_ref()
+                        .and_then(|p| self.art_cache.get(p).and_then(|o| o.as_ref()))
+                });
             if art.is_some() {
                 ui_kit::paint_rounded_art(ui, art_rect, theme, art, 14, Icon::MusicNote);
             } else {
@@ -6952,11 +6969,16 @@ impl MusicPlayerApp {
         {
             let art_size = inner.height() - 8.0;
             let (art_rect, _) = left_ui.allocate_exact_size(Vec2::splat(art_size), Sense::hover());
+            let bar_art = self.album_art.as_ref().or_else(|| {
+                self.album_art_path
+                    .as_ref()
+                    .and_then(|p| self.art_cache.get(p).and_then(|o| o.as_ref()))
+            });
             ui_kit::paint_album_tile(
                 &left_ui,
                 art_rect,
                 theme,
-                self.album_art.as_ref(),
+                bar_art,
                 self.audio.state() == PlaybackState::Playing,
                 playing_track.is_some(),
                 left_ui.ctx().input(|i| i.time),
