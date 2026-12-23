@@ -750,6 +750,21 @@ pub fn scan_directories_async(
         let mut index_hits = 0usize;
         for (src, entry) in cloud_entries {
             if let Some(cached) = cache_map.get(&entry.virtual_path) {
+                let has_moji = |s: &str| {
+                    let all_l1 = s.chars().all(|c| (c as u32) <= 0xFF);
+                    let has_ctrl = s.chars().any(|c| {
+                        (c < ' ' && !matches!(c, '\t' | '\n' | '\r'))
+                            || ('\u{007F}'..='\u{009F}').contains(&c)
+                    });
+                    has_ctrl
+                        || (all_l1
+                            && s.chars().any(|c| ('\u{0080}'..='\u{00FF}').contains(&c))
+                            && s.len() >= 3
+                            && {
+                                let raw: Vec<u8> = s.chars().map(|c| c as u8).collect();
+                                std::str::from_utf8(&raw).is_ok()
+                            })
+                };
                 let looks_broken = cached.duration_secs <= 0.0
                     || cached.duration_secs > 18_000.0
                     || (entry.file_size > 200_000 && cached.duration_secs < 5.0)
@@ -757,7 +772,10 @@ pub fn scan_directories_async(
                     || cached.artist.contains("??")
                     || cached.title.contains('\u{FFFD}')
                     || cached.artist.contains('\u{FFFD}')
-                    || (cached.title.contains(" - ") && cached.title.contains('_'));
+                    || (cached.title.contains(" - ") && cached.title.contains('_'))
+                    || has_moji(&cached.title)
+                    || has_moji(&cached.artist)
+                    || has_moji(&cached.album);
                 if entry.file_size > 0 && entry.file_size == cached.file_size_bytes && !looks_broken
                 {
                     cached_hits.push(cached.clone());

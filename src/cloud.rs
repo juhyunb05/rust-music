@@ -939,8 +939,8 @@ fn format_from_filename(filename: &str) -> String {
         .unwrap_or_else(|| "AUDIO".to_string())
 }
 
-/// Repair legacy Korean CP949/EUC-KR bytes that were mis-decoded as Latin-1
-/// (common in ID3v1 / old ID3v2 frames). Leaves valid Unicode / Hangul untouched.
+/// Repair legacy UTF-8 or Korean CP949/EUC-KR bytes that were mis-decoded as Latin-1
+/// (common in ID3v1 / old ID3v2 frames). Leaves valid Unicode (`ROSÉ`, `CRÈME`, Hangul, etc.) untouched.
 pub fn fix_korean_mojibake(s: &str) -> String {
     let trimmed = s.trim();
     if trimmed.is_empty() {
@@ -950,12 +950,22 @@ pub fn fix_korean_mojibake(s: &str) -> String {
     let all_latin1 = trimmed.chars().all(|c| (c as u32) <= 0xFF);
     if has_high_latin && all_latin1 {
         let raw: Vec<u8> = trimmed.chars().map(|c| c as u8).collect();
+        // 1. Try UTF-8 first (fixes `ë\x94± 10cmë§\x8c` -> `딱 10cm만`, `ê¶\x8cì§\x84ì\x95\x84` -> `권진아`).
+        if let Ok(utf8) = std::str::from_utf8(&raw) {
+            return utf8.trim().to_string();
+        }
+        // 2. Fallback to legacy Korean CP949/EUC-KR.
         let (decoded, _, had_errors) = encoding_rs::EUC_KR.decode(&raw);
         if !had_errors && decoded.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)) {
-            return decoded.into_owned();
+            return decoded.trim().to_string();
         }
     }
     trimmed.to_string()
+}
+
+fn has_garbled_control_chars(s: &str) -> bool {
+    s.chars()
+        .any(|c| (c < ' ' && !matches!(c, '\t' | '\n' | '\r')) || ('\u{007F}'..='\u{009F}').contains(&c))
 }
 
 /// Compute total ID3v2 tag length (header + payload) if `bytes` starts with `ID3`.
@@ -1405,7 +1415,11 @@ pub fn parse_cloud_track_metadata(
         if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
             let clean_tag = |raw: &str| -> Option<String> {
                 let s = fix_korean_mojibake(raw);
-                if s.is_empty() || s.contains("??") || s.contains('\u{FFFD}') {
+                if s.is_empty()
+                    || s.contains("??")
+                    || s.contains('\u{FFFD}')
+                    || has_garbled_control_chars(&s)
+                {
                     None
                 } else {
                     Some(s)
@@ -1737,7 +1751,11 @@ mod tests {
         let (bytes, _, _) = encoding_rs::EUC_KR.encode("아이유");
         let mojibake: String = bytes.iter().map(|&b| b as char).collect();
         assert_eq!(fix_korean_mojibake(&mojibake), "아이유");
-        // Valid UTF-8 Hangul stays untouched
+        // "딱 10cm만" encoded in UTF-8 bytes mis-interpreted as Latin-1 chars
+        let utf8_moji: String = "딱 10cm만".as_bytes().iter().map(|&b| b as char).collect();
+        assert_eq!(fix_korean_mojibake(&utf8_moji), "딱 10cm만");
+        // Valid UTF-8 accents & Hangul stay untouched
+        assert_eq!(fix_korean_mojibake("ROSÉ"), "ROSÉ");
         assert_eq!(fix_korean_mojibake("라일락"), "라일락");
     }
 
