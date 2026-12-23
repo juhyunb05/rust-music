@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const HEADER_RANGE_BYTES: u64 = 64 * 1024; // 64 KB initial probe
+const HEADER_RANGE_BYTES: u64 = 128 * 1024; // 128 KB initial probe (fewer 2nd round-trips)
 const MAX_HEADER_RANGE_BYTES: u64 = 2 * 1024 * 1024; // 2 MB cap for ID3v2 / FLAC PICTURE blocks
 const TAIL_RANGE_BYTES: u64 = 32 * 1024; // 32 KB (ID3v1 / APEv2 fallback)
 
@@ -371,8 +371,8 @@ fn agent() -> ureq::Agent {
             ureq::AgentBuilder::new()
                 .timeout_connect(Duration::from_secs(10))
                 .timeout_read(Duration::from_secs(20))
-                .max_idle_connections(32)
-                .max_idle_connections_per_host(16)
+                .max_idle_connections(64)
+                .max_idle_connections_per_host(32)
                 .build()
         })
         .clone()
@@ -847,25 +847,71 @@ fn fetch_range_bytes(
     start: u64,
     end_inclusive: u64,
 ) -> Option<Vec<u8>> {
-    let mut req = client
-        .get(url)
-        .set("Range", &format!("bytes={start}-{end_inclusive}"));
-    if let Some(a) = auth_header {
-        req = req.set("Authorization", a);
-    }
-    let resp = req.call().ok()?;
-    let status = resp.status();
-    if status != 206 && status != 200 {
-        return None;
-    }
+    const BACKOFF_MS: [u64; 2] = [150, 400];
     let max_len = (end_inclusive.saturating_sub(start) + 1) as usize;
-    let mut out = Vec::with_capacity(max_len.min(512 * 1024));
-    let _ = resp.into_reader().take(max_len as u64).read_to_end(&mut out);
-    if out.is_empty() {
-        None
-    } else {
-        Some(out)
+    for attempt in 0..=BACKOFF_MS.len() {
+        let mut req = client
+            .get(url)
+            .set("Range", &format!("bytes={start}-{end_inclusive}"));
+        if let Some(a) = auth_header {
+            req = req.set("Authorization", a);
+        }
+        match req.call() {
+            Ok(resp) => {
+                let status = resp.status();
+                if status != 206 && status != 200 {
+                    return None;
+                }
+                let mut out = Vec::with_capacity(max_len.min(512 * 1024));
+                let _ = resp.into_reader().take(max_len as u64).read_to_end(&mut out);
+                return if out.is_empty() { None } else { Some(out) };
+            }
+            Err(ureq::Error::Status(code, _)) if code == 429 || code >= 500 => {
+                if attempt < BACKOFF_MS.len() {
+                    std::thread::sleep(Duration::from_millis(BACKOFF_MS[attempt]));
+                    continue;
+                }
+                return None;
+            }
+            Err(_) => return None,
+        }
     }
+    None
+}
+
+/// Build a lightweight Track stub for a cloud entry without any HTTP Range request.
+pub fn build_cloud_entry_stub(source: &CloudSourceConfig, entry: &CloudEntry) -> Track {
+    let (artist, title) = filename_to_artist_title(&entry.filename);
+    let format = format_from_filename(&entry.filename);
+    let mut track = Track {
+        path: entry.virtual_path.clone(),
+        format,
+        file_size_bytes: entry.file_size,
+        modified_secs: entry.modified_secs,
+        title,
+        artist,
+        album: source.name.clone(),
+        album_artist: String::new(),
+        genre: String::new(),
+        year: None,
+        track_number: None,
+        disc_number: None,
+        composer: String::new(),
+        comment: String::new(),
+        embedded_lyrics: None,
+        has_sidecar_subtitle: false,
+        replaygain_gain_db: None,
+        duration_secs: 0.0,
+        bitrate_kbps: None,
+        sample_rate_hz: None,
+        bit_depth: None,
+        channels: None,
+        all_tags: Vec::new(),
+        searchable_lyrics: String::new(),
+        search_blob: String::new(),
+    };
+    track.rebuild_search_blob();
+    track
 }
 
 pub fn filename_to_artist_title(filename: &str) -> (String, String) {
@@ -1233,6 +1279,125 @@ pub fn parse_cloud_track_metadata(
 
     track.rebuild_search_blob();
     track
+}
+
+/// List JSON files inside `<source_root>/.rustmusicdata/` (returns filename -> URL/file_id).
+pub fn list_sync_dir_files(
+    source: &mut CloudSourceConfig,
+) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    match source.kind {
+        CloudSourceKind::WebDav => {
+            let root = source.url.trim().trim_end_matches('/');
+            if !root.starts_with("http://") && !root.starts_with("https://") {
+                return out;
+            }
+            for name in [
+                crate::cloud_sync::INDEX_FILE,
+                crate::cloud_sync::LIKES_FILE,
+                crate::cloud_sync::PLAYLISTS_FILE,
+            ] {
+                out.insert(
+                    name.to_string(),
+                    format!("{root}/{}/{name}", crate::cloud_sync::SYNC_DIR_NAME),
+                );
+            }
+        }
+        CloudSourceKind::GoogleDrive => {
+            let Ok(token) = ensure_gdrive_access_token(source) else {
+                return out;
+            };
+            let client = agent();
+            let parent = if source.folder_id.trim().is_empty() {
+                "root".to_string()
+            } else {
+                source.folder_id.trim().to_string()
+            };
+            let q = format!(
+                "'{}' in parents and name = '{}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false",
+                parent.replace('\'', "\\'"),
+                crate::cloud_sync::SYNC_DIR_NAME,
+            );
+            let Ok(resp) = client
+                .get("https://www.googleapis.com/drive/v3/files")
+                .set("Authorization", &format!("Bearer {token}"))
+                .query("q", &q)
+                .query("pageSize", "10")
+                .query("fields", "files(id,name)")
+                .query("supportsAllDrives", "true")
+                .query("includeItemsFromAllDrives", "true")
+                .call()
+            else {
+                return out;
+            };
+            let Ok(val) = resp.into_json::<serde_json::Value>() else {
+                return out;
+            };
+            let Some(sync_folder_id) = val
+                .get("files")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|f| f.get("id"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+            else {
+                return out;
+            };
+
+            let q2 = format!(
+                "'{}' in parents and trashed = false",
+                sync_folder_id.replace('\'', "\\'")
+            );
+            let Ok(resp2) = client
+                .get("https://www.googleapis.com/drive/v3/files")
+                .set("Authorization", &format!("Bearer {token}"))
+                .query("q", &q2)
+                .query("pageSize", "50")
+                .query("fields", "files(id,name)")
+                .query("supportsAllDrives", "true")
+                .query("includeItemsFromAllDrives", "true")
+                .call()
+            else {
+                return out;
+            };
+            if let Ok(val2) = resp2.into_json::<serde_json::Value>() {
+                if let Some(arr) = val2.get("files").and_then(|v| v.as_array()) {
+                    for f in arr {
+                        if let (Some(id), Some(name)) = (
+                            f.get("id").and_then(|v| v.as_str()),
+                            f.get("name").and_then(|v| v.as_str()),
+                        ) {
+                            out.insert(name.to_string(), id.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Download a JSON file from `.rustmusicdata/` into memory.
+pub fn download_sync_json(source: &mut CloudSourceConfig, locator: &str) -> Option<String> {
+    let (url, auth) = match source.kind {
+        CloudSourceKind::WebDav => (locator.to_string(), webdav_auth_header(source)),
+        CloudSourceKind::GoogleDrive => {
+            let token = ensure_gdrive_access_token(source).ok()?;
+            (
+                format!("https://www.googleapis.com/drive/v3/files/{locator}?alt=media"),
+                Some(format!("Bearer {token}")),
+            )
+        }
+    };
+    let mut req = agent().get(&url);
+    if let Some(ref a) = auth {
+        req = req.set("Authorization", a);
+    }
+    let resp = req.call().ok()?;
+    if resp.status() != 200 {
+        return None;
+    }
+    resp.into_string().ok()
 }
 
 /// Download a cloud track fully to the temp cache file (streaming, atomic rename).

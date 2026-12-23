@@ -4,6 +4,7 @@ mod app;
 mod apple_ui;
 mod audio;
 mod cloud;
+mod cloud_sync;
 mod config;
 mod i18n;
 mod metadata;

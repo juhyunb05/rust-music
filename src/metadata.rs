@@ -591,6 +591,9 @@ pub fn save_library_cache_async(tracks: Vec<Track>) {
 
 pub enum ScanMessage {
     Started { total: usize },
+    /// Stage 1: filename-based stubs for newly discovered cloud tracks so
+    /// the full list becomes visible and playable immediately.
+    CloudStubs { tracks: Vec<Track> },
     Batch {
         tracks: Vec<Track>,
         scanned: usize,
@@ -626,11 +629,11 @@ pub fn scan_directories_async(
         let mut audio_paths: Vec<PathBuf> = Vec::new();
         let mut seen: HashSet<PathBuf> = HashSet::new();
 
-        for dir in dirs {
+        for dir in &dirs {
             if !dir.exists() {
                 continue;
             }
-            for entry in WalkDir::new(&dir).follow_links(true).into_iter().flatten() {
+            for entry in WalkDir::new(dir).follow_links(true).into_iter().flatten() {
                 let p = entry.path();
                 if p.is_file() && is_supported_audio_file(p) {
                     let pb = p.to_path_buf();
@@ -641,10 +644,36 @@ pub fn scan_directories_async(
             }
         }
 
+        // Load any `.rustmusicdata/index.json` found in local/mounted folders first
+        // so cloud tracks can match metadata in memory with 0 HTTP Range requests.
+        let mut sync_index_map: HashMap<String, crate::cloud_sync::SyncedTrack> = HashMap::new();
+        for dir in &dirs {
+            let snap = crate::cloud_sync::load_from_local_dir(dir);
+            if let Some(idx) = snap.index {
+                let m = crate::cloud_sync::build_index_map(&idx);
+                crate::slog(&format!(
+                    "sync index loaded from {}: {} tracks",
+                    dir.display(),
+                    idx.tracks.len()
+                ));
+                sync_index_map.extend(m);
+            }
+        }
+
         // Discover remote audio entries from configured cloud sources
         let mut cloud_entries: Vec<(crate::config::CloudSourceConfig, crate::cloud::CloudEntry)> =
             Vec::new();
         for mut src in cloud_sources {
+            // Also check `<cloud_source>/.rustmusicdata/index.json`
+            let cloud_snap = crate::cloud_sync::load_from_cloud_source(&mut src);
+            if let Some(idx) = cloud_snap.index {
+                crate::slog(&format!(
+                    "sync index loaded from cloud [{}]: {} tracks",
+                    src.name,
+                    idx.tracks.len()
+                ));
+                sync_index_map.extend(crate::cloud_sync::build_index_map(&idx));
+            }
             let res = match src.kind {
                 crate::config::CloudSourceKind::WebDav => crate::cloud::list_webdav_audio(&src),
                 crate::config::CloudSourceKind::GoogleDrive => {
@@ -703,12 +732,22 @@ pub fn scan_directories_async(
                     continue;
                 }
             }
+            // Fast path: match OS-mounted cloud files against `.rustmusicdata/index.json`
+            if crate::cloud::is_deferred_local_file(&p) && !sync_index_map.is_empty() {
+                let (sz, _) = file_stat(&p);
+                let fname = crate::cloud_sync::track_filename(&p);
+                if let Some(st) = crate::cloud_sync::find_in_index(&sync_index_map, &fname, sz) {
+                    cached_hits.push(st.clone().into_track(p));
+                    continue;
+                }
+            }
             to_parse.push(p);
         }
 
-        // Split cloud entries into cached (unchanged size & valid metadata) vs entries needing HTTP Range parse
+        // Split cloud entries into cached / sync-index hits vs entries needing HTTP Range parse
         let mut cloud_to_parse: Vec<(crate::config::CloudSourceConfig, crate::cloud::CloudEntry)> =
             Vec::new();
+        let mut index_hits = 0usize;
         for (src, entry) in cloud_entries {
             if let Some(cached) = cache_map.get(&entry.virtual_path) {
                 let looks_broken = cached.duration_secs <= 0.0
@@ -723,7 +762,23 @@ pub fn scan_directories_async(
                     continue;
                 }
             }
+            if !sync_index_map.is_empty() {
+                if let Some(st) = crate::cloud_sync::find_in_index(
+                    &sync_index_map,
+                    &entry.filename,
+                    entry.file_size,
+                ) {
+                    cached_hits.push(st.clone().into_track(entry.virtual_path));
+                    index_hits += 1;
+                    continue;
+                }
+            }
             cloud_to_parse.push((src, entry));
+        }
+        if index_hits > 0 {
+            crate::slog(&format!(
+                "sync index matched {index_hits} cloud tracks (skipped HTTP Range)"
+            ));
         }
 
         let scanned = Arc::new(AtomicUsize::new(0));
@@ -793,11 +848,21 @@ pub fn scan_directories_async(
             });
         }
 
-        // Parse cloud tracks via HTTP Range (keep-alive pooled across 12 workers)
+        // Stage 1: immediately emit lightweight stubs for cloud tracks needing Range parsing
+        // so the full library is visible & searchable right away (e.g. ~14s for 10,000+ tracks).
+        if !cloud_to_parse.is_empty() {
+            let stubs: Vec<Track> = cloud_to_parse
+                .iter()
+                .map(|(src, entry)| crate::cloud::build_cloud_entry_stub(src, entry))
+                .collect();
+            let _ = tx.send(ScanMessage::CloudStubs { tracks: stubs });
+        }
+
+        // Stage 2: Parse cloud tracks via HTTP Range (keep-alive pooled across 24 workers)
         if !cloud_to_parse.is_empty() {
             let queue = Arc::new(Mutex::new(cloud_to_parse.into_iter()));
             std::thread::scope(|s| {
-                for _ in 0..12 {
+                for _ in 0..24 {
                     let q = Arc::clone(&queue);
                     let sc = Arc::clone(&scanned);
                     let tx_w = tx.clone();

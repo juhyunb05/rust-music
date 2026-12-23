@@ -347,6 +347,7 @@ pub struct MusicPlayerApp {
     >,
     cloud_dl_active: bool,
     meta_hydrate_rx: Option<Receiver<Track>>,
+    scan_last_checkpoint: usize,
 }
 
 enum StartupMsg {
@@ -537,6 +538,7 @@ impl MusicPlayerApp {
             cloud_dl_rx: None,
             cloud_dl_active: false,
             meta_hydrate_rx: None,
+            scan_last_checkpoint: 0,
         }
     }
 
@@ -678,6 +680,7 @@ impl MusicPlayerApp {
         self.scan_rx = Some(rx);
         self.is_scanning = true;
         self.scan_progress = (0, 0);
+        self.scan_last_checkpoint = 0;
         let existing = self.tracks.clone();
         crate::cloud::set_active_sources(&self.config.cloud_sources);
         scan_directories_async(
@@ -698,31 +701,58 @@ impl MusicPlayerApp {
                     ScanMessage::Started { total } => {
                         self.scan_progress = (0, total);
                     }
+                    ScanMessage::CloudStubs { tracks: stubs } => {
+                        let mut existing: HashSet<PathBuf> =
+                            self.tracks.iter().map(|t| t.path.clone()).collect();
+                        let mut added = false;
+                        for t in stubs {
+                            if existing.insert(t.path.clone()) {
+                                self.tracks.push(t);
+                                added = true;
+                            }
+                        }
+                        if added {
+                            self.filtered_indices = (0..self.tracks.len()).collect();
+                            self.home_dirty = true;
+                        }
+                    }
                     ScanMessage::Batch {
                         tracks: batch,
                         scanned,
                         total,
                     } => {
-                        // Stream cloud tracks into the visible list live so users
-                        // don't wait minutes before seeing anything.
+                        // Stream cloud tracks into the visible list live (and upgrade stubs in-place).
                         let has_cloud = batch.iter().any(|t| crate::cloud::is_cloud_path(&t.path));
                         if has_cloud {
-                            let mut existing: HashSet<PathBuf> =
-                                self.tracks.iter().map(|t| t.path.clone()).collect();
-                            let mut added = false;
+                            let mut pos_map: HashMap<PathBuf, usize> = self
+                                .tracks
+                                .iter()
+                                .enumerate()
+                                .map(|(i, t)| (t.path.clone(), i))
+                                .collect();
+                            let mut changed = false;
                             for t in &batch {
-                                if existing.insert(t.path.clone()) {
+                                if let Some(&idx) = pos_map.get(&t.path) {
+                                    self.tracks[idx] = t.clone();
+                                    changed = true;
+                                } else {
+                                    let idx = self.tracks.len();
+                                    pos_map.insert(t.path.clone(), idx);
                                     self.tracks.push(t.clone());
-                                    added = true;
+                                    changed = true;
                                 }
                             }
-                            if added {
+                            if changed {
                                 self.filtered_indices = (0..self.tracks.len()).collect();
                                 self.home_dirty = true;
                             }
                         }
                         self.scan_buffer.extend(batch);
                         self.scan_progress = (scanned, total);
+                        if self.scan_buffer.len() >= self.scan_last_checkpoint + 200 {
+                            self.scan_last_checkpoint = self.scan_buffer.len();
+                            save_library_cache_async(self.scan_buffer.clone());
+                        }
                     }
                     ScanMessage::CloudNotice(msg) => {
                         notices.push(msg);
@@ -4950,6 +4980,17 @@ impl MusicPlayerApp {
                 );
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if ui_kit::button(ui, theme, self.tr("sync_btn_export"), None, ButtonVariant::Secondary, 28.0)
+                    .clicked()
+                {
+                    self.export_sync_data();
+                }
+                if ui_kit::button(ui, theme, self.tr("sync_btn_import"), None, ButtonVariant::Secondary, 28.0)
+                    .clicked()
+                {
+                    self.import_sync_data();
+                }
                 if self.selected_cloud_idx.is_some()
                     && ui_kit::button(ui, theme, self.tr("btn_delete"), None, ButtonVariant::Destructive, 28.0)
                         .clicked()
@@ -4959,6 +5000,7 @@ impl MusicPlayerApp {
                             self.config.cloud_sources.remove(idx);
                             self.selected_cloud_idx = None;
                             self.config.save();
+                            crate::cloud::set_active_sources(&self.config.cloud_sources);
                             self.start_rescan();
                         }
                     }
@@ -8101,6 +8143,102 @@ impl MusicPlayerApp {
                 self.config.eq_preamp,
                 self.config.normalize_volume,
             );
+        }
+    }
+
+    fn export_sync_data(&mut self) {
+        let target_dir = self
+            .selected_dir_idx
+            .and_then(|i| self.config.directories.get(i).cloned())
+            .or_else(|| {
+                self.config
+                    .directories
+                    .iter()
+                    .find(|d| crate::cloud::is_cloud_mount_path(d))
+                    .cloned()
+            })
+            .or_else(|| rfd::FileDialog::new().pick_folder());
+        let Some(dir) = target_dir else {
+            return;
+        };
+        match crate::cloud_sync::export_to_local_dir(
+            &dir,
+            &self.tracks,
+            &self.config.liked_paths,
+            &self.playlists,
+        ) {
+            Ok((ti, li, pi)) => {
+                self.show_toast(
+                    self.tr("sync_export_ok")
+                        .replace("{tracks}", &ti.to_string())
+                        .replace("{likes}", &li.to_string())
+                        .replace("{playlists}", &pi.to_string()),
+                );
+            }
+            Err(e) => {
+                self.show_toast(self.tr("sync_export_err").replace("{msg}", &e));
+            }
+        }
+    }
+
+    fn import_sync_data(&mut self) {
+        let mut total_likes = 0usize;
+        let mut total_pls = 0usize;
+        let mut found_any = false;
+        let lang = self.lang();
+
+        for dir in self.config.directories.clone() {
+            let snap = crate::cloud_sync::load_from_local_dir(&dir);
+            if snap.likes.is_some() || snap.playlists.is_some() || snap.index.is_some() {
+                found_any = true;
+                let (l, p) = crate::cloud_sync::apply_likes_and_playlists(
+                    &self.tracks,
+                    &mut self.config.liked_paths,
+                    &mut self.playlists,
+                    &snap,
+                    lang,
+                );
+                total_likes += l;
+                total_pls += p;
+            }
+        }
+
+        let mut token_changed = false;
+        for src in self.config.cloud_sources.iter_mut() {
+            let old_tok = src.access_token.clone();
+            let snap = crate::cloud_sync::load_from_cloud_source(src);
+            if src.access_token != old_tok {
+                token_changed = true;
+            }
+            if snap.likes.is_some() || snap.playlists.is_some() || snap.index.is_some() {
+                found_any = true;
+                let (l, p) = crate::cloud_sync::apply_likes_and_playlists(
+                    &self.tracks,
+                    &mut self.config.liked_paths,
+                    &mut self.playlists,
+                    &snap,
+                    lang,
+                );
+                total_likes += l;
+                total_pls += p;
+            }
+        }
+
+        if token_changed || total_likes > 0 {
+            self.config.save();
+        }
+        if total_likes > 0 && self.config.likes_autosync {
+            sync_favorites_wpl(&self.config.liked_paths);
+        }
+        if found_any {
+            self.home_dirty = true;
+            self.show_toast(
+                self.tr("sync_import_ok")
+                    .replace("{likes}", &total_likes.to_string())
+                    .replace("{playlists}", &total_pls.to_string()),
+            );
+        } else {
+            self.show_toast(self.tr("sync_not_found"));
         }
     }
 
