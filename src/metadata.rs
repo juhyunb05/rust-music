@@ -706,12 +706,19 @@ pub fn scan_directories_async(
             to_parse.push(p);
         }
 
-        // Split cloud entries into cached (unchanged size) vs entries needing HTTP Range parse
+        // Split cloud entries into cached (unchanged size & valid metadata) vs entries needing HTTP Range parse
         let mut cloud_to_parse: Vec<(crate::config::CloudSourceConfig, crate::cloud::CloudEntry)> =
             Vec::new();
         for (src, entry) in cloud_entries {
             if let Some(cached) = cache_map.get(&entry.virtual_path) {
-                if entry.file_size > 0 && entry.file_size == cached.file_size_bytes {
+                let looks_broken = cached.duration_secs <= 0.0
+                    || (entry.file_size > 200_000 && cached.duration_secs < 5.0)
+                    || cached.title.contains("??")
+                    || cached.artist.contains("??")
+                    || cached.title.contains('\u{FFFD}')
+                    || cached.artist.contains('\u{FFFD}');
+                if entry.file_size > 0 && entry.file_size == cached.file_size_bytes && !looks_broken
+                {
                     cached_hits.push(cached.clone());
                     continue;
                 }

@@ -1220,11 +1220,13 @@ pub fn parse_cloud_track_metadata(
         }
     }
 
-    // Approximate duration from file size when partial parse couldn't get it.
-    if track.duration_secs <= 0.0 {
-        if let (Some(kbps), size) = (track.bitrate_kbps, track.file_size_bytes) {
-            if kbps > 0 && size > 0 {
-                track.duration_secs = (size as f64 * 8.0) / (kbps as f64 * 1000.0);
+    // Partial HTTP Range buffers often make MP3/AAC duration look tiny (e.g. 0.8s).
+    // When file_size is large relative to the computed duration, recompute from bitrate.
+    if let (Some(kbps), size) = (track.bitrate_kbps, track.file_size_bytes) {
+        if kbps > 0 && size > 0 {
+            let approx = (size as f64 * 8.0) / (kbps as f64 * 1000.0);
+            if track.duration_secs <= 0.0 || (approx > 10.0 && track.duration_secs < approx * 0.25) {
+                track.duration_secs = approx;
             }
         }
     }
