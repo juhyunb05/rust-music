@@ -690,7 +690,7 @@ pub fn scan_directories_async(
                 if sz == cached.file_size_bytes
                     && mt == cached.modified_secs
                     && mt != 0
-                    && cached.duration_secs > 0.0
+                    && (cached.duration_secs > 0.0 || crate::cloud::is_deferred_local_file(&p))
                     && !cached_track_needs_lyrics_reparse(cached)
                 {
                     cached_hits.push(cached.clone());
@@ -745,7 +745,11 @@ pub fn scan_directories_async(
                             let Some(path) = next_path else {
                                 break;
                             };
-                            let track = Track::from_path(&path);
+                            let track = if crate::cloud::is_deferred_local_file(&path) {
+                                crate::cloud::build_cloud_mount_stub_track(&path)
+                            } else {
+                                Track::from_path(&path)
+                            };
                             local_batch.push(track);
                             let done = sc.fetch_add(1, Ordering::Relaxed) + 1;
 
@@ -865,6 +869,10 @@ pub fn load_album_art_rgba(path: &Path, target_size: u32) -> Option<(usize, usiz
             let (w, h) = rgba.dimensions();
             return Some((w as usize, h as usize, rgba.into_raw()));
         }
+    }
+    // Never trigger an OS cloud download just to render an uncached thumbnail.
+    if crate::cloud::is_deferred_local_file(path) {
+        return None;
     }
 
     let mut raw_bytes: Option<Vec<u8>> = None;

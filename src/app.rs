@@ -346,6 +346,7 @@ pub struct MusicPlayerApp {
         )>,
     >,
     cloud_dl_active: bool,
+    meta_hydrate_rx: Option<Receiver<Track>>,
 }
 
 enum StartupMsg {
@@ -534,6 +535,7 @@ impl MusicPlayerApp {
             cloud_oauth_pending: false,
             cloud_dl_rx: None,
             cloud_dl_active: false,
+            meta_hydrate_rx: None,
         }
     }
 
@@ -884,6 +886,8 @@ impl MusicPlayerApp {
             let key = recommend::path_key(&track.path);
             if self.analysis.valid_for(track).is_some()
                 || self.analysis_scheduled.contains(&key)
+                || crate::cloud::is_cloud_path(&track.path)
+                || crate::cloud::is_deferred_local_file(&track.path)
             {
                 continue;
             }
@@ -1484,9 +1488,44 @@ impl MusicPlayerApp {
                 if self.config.auto_fetch_synced_lyrics && !self.subtitles.is_synced {
                     self.trigger_online_lyrics_fetch();
                 }
+
+                // If this was a deferred OS-mounted cloud file stub, now that playback
+                // materialized the single file, parse its real tags in the background.
+                if track.duration_secs <= 0.0
+                    && !crate::cloud::is_cloud_path(&track.path)
+                    && crate::cloud::is_deferred_local_file(audio_path)
+                {
+                    let (tx, rx) = mpsc::channel();
+                    self.meta_hydrate_rx = Some(rx);
+                    let path_clone = audio_path.to_path_buf();
+                    std::thread::spawn(move || {
+                        let parsed = Track::from_path(&path_clone);
+                        let _ = tx.send(parsed);
+                    });
+                }
             }
             Err(e) => {
                 self.show_toast(self.tr("toast_play_error").replace("{msg}", &e));
+            }
+        }
+    }
+
+    fn poll_meta_hydrate(&mut self) {
+        let hydrated = if let Some(ref rx) = self.meta_hydrate_rx {
+            rx.try_recv().ok()
+        } else {
+            None
+        };
+        if let Some(parsed) = hydrated {
+            self.meta_hydrate_rx = None;
+            if let Some(slot) = self.tracks.iter_mut().find(|t| paths_equal(&t.path, &parsed.path)) {
+                *slot = parsed.clone();
+                if self.subtitles.lines.is_empty() {
+                    self.subtitles =
+                        load_subtitles_for_track(&parsed.path, parsed.embedded_lyrics.as_deref());
+                }
+                self.home_dirty = true;
+                save_library_cache_async(self.tracks.clone());
             }
         }
     }
@@ -4847,6 +4886,23 @@ impl MusicPlayerApp {
                             FontId::proportional(13.0),
                             theme.text_primary,
                         );
+                        if crate::cloud::is_cloud_mount_path(dir) {
+                            let badge = self.tr("cloud_mount_badge");
+                            let badge_w = 88.0;
+                            let badge_rect = Rect::from_min_size(
+                                Pos2::new(rect.right() - badge_w - 10.0, rect.center().y - 10.0),
+                                Vec2::new(badge_w, 20.0),
+                            );
+                            ui.painter()
+                                .rect_filled(badge_rect, CornerRadius::same(5), theme.row_selected);
+                            ui.painter().text(
+                                badge_rect.center(),
+                                Align2::CENTER_CENTER,
+                                badge,
+                                FontId::proportional(10.5),
+                                theme.accent_text,
+                            );
+                        }
                         if resp.clicked() {
                             self.selected_dir_idx = Some(i);
                             self.selected_cloud_idx = None;
@@ -8447,6 +8503,7 @@ impl eframe::App for MusicPlayerApp {
         self.poll_scan();
         self.poll_cloud_download();
         self.poll_cloud_oauth();
+        self.poll_meta_hydrate();
         self.poll_art_thumbs(ctx);
         self.poll_lyrics_fetch();
         self.poll_analysis(ctx);

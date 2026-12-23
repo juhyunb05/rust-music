@@ -66,6 +66,123 @@ pub fn is_cloud_path(path: &Path) -> bool {
     s.starts_with(WEBDAV_PREFIX) || s.starts_with(GDRIVE_PREFIX)
 }
 
+/// Returns true if the OS reports this file as an online-only / evicted cloud placeholder
+/// (without reading file contents or triggering a download).
+pub fn is_cloud_placeholder(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt;
+        // SF_DATALESS (0x40000000): macOS File Provider evicted / online-only file.
+        const SF_DATALESS: u32 = 0x4000_0000;
+        return (meta.st_flags() & SF_DATALESS) != 0;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Cloud Files API / OneDrive / Drive placeholder attributes.
+        const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
+        const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
+        const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+        let attrs = meta.file_attributes();
+        return (attrs
+            & (FILE_ATTRIBUTE_OFFLINE
+                | FILE_ATTRIBUTE_RECALL_ON_OPEN
+                | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS))
+            != 0;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+/// Returns true if `path` resides inside a known OS cloud streaming mount
+/// (Google Drive for Desktop, iCloud Drive, OneDrive, Dropbox).
+pub fn is_cloud_mount_path(path: &Path) -> bool {
+    let norm = path.to_string_lossy().replace('\\', "/").to_lowercase();
+    const MARKERS: &[&str] = &[
+        "/library/cloudstorage/",
+        "/library/mobile documents/",
+        "/volumes/googledrive",
+        "/google drive/",
+        "/my drive/",
+        "/내 드라이브/",
+        "/onedrive",
+        "/icloud drive/",
+        "/dropbox/",
+    ];
+    MARKERS.iter().any(|m| norm.contains(m))
+}
+
+/// Returns true for local-looking files whose contents must NOT be eagerly read
+/// during scanning, thumbnailing, or background audio analysis.
+pub fn is_deferred_local_file(path: &Path) -> bool {
+    is_cloud_placeholder(path) || is_cloud_mount_path(path)
+}
+
+/// Build a lightweight Track stub using only `stat` metadata and path/filename
+/// (never opens or reads the file, so OS cloud mounts will NOT download it).
+pub fn build_cloud_mount_stub_track(path: &Path) -> Track {
+    let (file_size_bytes, modified_secs) = std::fs::metadata(path)
+        .map(|m| {
+            let mt = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            (m.len(), mt)
+        })
+        .unwrap_or((0, 0));
+
+    let filename = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let (artist, title) = filename_to_artist_title(filename);
+    let album = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+    let format = format_from_filename(filename);
+
+    let mut track = Track {
+        path: path.to_path_buf(),
+        format,
+        file_size_bytes,
+        modified_secs,
+        title,
+        artist,
+        album,
+        album_artist: String::new(),
+        genre: String::new(),
+        year: None,
+        track_number: None,
+        disc_number: None,
+        composer: String::new(),
+        comment: String::new(),
+        embedded_lyrics: None,
+        has_sidecar_subtitle: false,
+        replaygain_gain_db: None,
+        duration_secs: 0.0,
+        bitrate_kbps: None,
+        sample_rate_hz: None,
+        bit_depth: None,
+        channels: None,
+        all_tags: Vec::new(),
+        searchable_lyrics: String::new(),
+        search_blob: String::new(),
+    };
+    track.rebuild_search_blob();
+    track
+}
+
 pub fn make_webdav_path(source_id: &str, url: &str) -> PathBuf {
     PathBuf::from(format!("{WEBDAV_PREFIX}{source_id}/{url}"))
 }
@@ -1031,5 +1148,33 @@ mod tests {
             filename_to_artist_title("SoloTrack.mp3"),
             ("".into(), "SoloTrack".into())
         );
+    }
+
+    #[test]
+    fn detects_os_cloud_mount_paths() {
+        assert!(is_cloud_mount_path(Path::new(
+            "/Users/test/Library/CloudStorage/GoogleDrive-me@gmail.com/My Drive/Music"
+        )));
+        assert!(is_cloud_mount_path(Path::new(
+            "/Users/test/Library/Mobile Documents/com~apple~CloudDocs/Music"
+        )));
+        assert!(is_cloud_mount_path(Path::new(
+            r"G:\내 드라이브\Music\IU - Lilac.flac"
+        )));
+        assert!(is_cloud_mount_path(Path::new(
+            r"C:\Users\me\OneDrive\Music"
+        )));
+        assert!(!is_cloud_mount_path(Path::new("/Users/test/Music/Albums")));
+    }
+
+    #[test]
+    fn builds_stub_track_from_cloud_mount_path() {
+        let p = Path::new("/Users/test/Library/CloudStorage/GoogleDrive-a@b.com/My Drive/LILAC/IU - Lilac.flac");
+        let t = build_cloud_mount_stub_track(p);
+        assert_eq!(t.artist, "IU");
+        assert_eq!(t.title, "Lilac");
+        assert_eq!(t.album, "LILAC");
+        assert_eq!(t.format, "FLAC");
+        assert_eq!(t.duration_secs, 0.0);
     }
 }
