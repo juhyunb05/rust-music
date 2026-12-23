@@ -15,16 +15,38 @@ echo "Building ${BIN_NAME} (release)..."
 cargo build --release --manifest-path "$ROOT_DIR/Cargo.toml"
 
 if [[ ! -f "$ROOT_DIR/assets/icon.icns" ]]; then
-  echo "Generating assets/icon.icns from assets/icon.png..."
-  TMP_ICONSET="$(mktemp -d)/icon.iconset"
-  mkdir -p "$TMP_ICONSET"
-  for size in 16 32 128 256 512; do
-    sips -z "$size" "$size" "$ROOT_DIR/assets/icon.png" --out "$TMP_ICONSET/icon_${size}x${size}.png" >/dev/null
-    double=$((size * 2))
-    sips -z "$double" "$double" "$ROOT_DIR/assets/icon.png" --out "$TMP_ICONSET/icon_${size}x${size}@2x.png" >/dev/null
-  done
-  iconutil -c icns "$TMP_ICONSET" -o "$ROOT_DIR/assets/icon.icns"
-  rm -rf "$(dirname "$TMP_ICONSET")"
+  echo "Generating assets/icon.icns from assets/icon.png (macOS 824/1024 HIG grid)..."
+  python3 - "$ROOT_DIR/assets/icon.png" "$ROOT_DIR/assets/icon.icns" <<'PY'
+import shutil, subprocess, sys, tempfile
+from pathlib import Path
+from PIL import Image
+
+src_path, out_path = Path(sys.argv[1]), Path(sys.argv[2])
+src = Image.open(src_path).convert("RGBA")
+bbox = src.getbbox()
+content = src.crop(bbox) if bbox else src
+
+canvas_size, body_size = 1024, 824
+w, h = content.size
+scale = min(body_size / w, body_size / h)
+nw, nh = round(w * scale), round(h * scale)
+resized = content.resize((nw, nh), Image.Resampling.LANCZOS)
+
+canvas = Image.new("RGBA", (canvas_size, canvas_size), (0, 0, 0, 0))
+canvas.paste(resized, ((canvas_size - nw) // 2, (canvas_size - nh) // 2), resized)
+
+tmp = Path(tempfile.mkdtemp())
+try:
+    iconset = tmp / "icon.iconset"
+    iconset.mkdir()
+    for size in (16, 32, 128, 256, 512):
+        canvas.resize((size, size), Image.Resampling.LANCZOS).save(iconset / f"icon_{size}x{size}.png")
+        d = size * 2
+        canvas.resize((d, d), Image.Resampling.LANCZOS).save(iconset / f"icon_{size}x{size}@2x.png")
+    subprocess.run(["iconutil", "-c", "icns", str(iconset), "-o", str(out_path)], check=True)
+finally:
+    shutil.rmtree(tmp)
+PY
 fi
 
 echo "Packaging ${APP_DIR}..."
