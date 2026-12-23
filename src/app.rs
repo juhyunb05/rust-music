@@ -2464,14 +2464,19 @@ impl MusicPlayerApp {
                     }
                     for row in rows {
                         ui.horizontal(|ui| {
-                            ui.add_sized(
-                                [inner_w * 0.62, 16.0],
-                                egui::Label::new(
-                                    egui::RichText::new(&row.label)
-                                        .size(11.0)
-                                        .color(theme.text_primary),
-                                )
-                                .truncate(),
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(inner_w * 0.62, 16.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&row.label)
+                                                .size(11.0)
+                                                .color(theme.text_primary),
+                                        )
+                                        .truncate(),
+                                    );
+                                },
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.label(
