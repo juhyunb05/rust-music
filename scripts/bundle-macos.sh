@@ -14,39 +14,20 @@ RESOURCES_DIR="$CONTENTS_DIR/Resources"
 echo "Building ${BIN_NAME} (release)..."
 cargo build --release --manifest-path "$ROOT_DIR/Cargo.toml"
 
-if [[ ! -f "$ROOT_DIR/assets/icon.icns" ]]; then
-  echo "Generating assets/icon.icns from assets/icon.png (macOS 824/1024 HIG grid)..."
-  python3 - "$ROOT_DIR/assets/icon.png" "$ROOT_DIR/assets/icon.icns" <<'PY'
-import shutil, subprocess, sys, tempfile
-from pathlib import Path
-from PIL import Image
-
-src_path, out_path = Path(sys.argv[1]), Path(sys.argv[2])
-src = Image.open(src_path).convert("RGBA")
-bbox = src.getbbox()
-content = src.crop(bbox) if bbox else src
-
-canvas_size, body_size = 1024, 824
-w, h = content.size
-scale = min(body_size / w, body_size / h)
-nw, nh = round(w * scale), round(h * scale)
-resized = content.resize((nw, nh), Image.Resampling.LANCZOS)
-
-canvas = Image.new("RGBA", (canvas_size, canvas_size), (0, 0, 0, 0))
-canvas.paste(resized, ((canvas_size - nw) // 2, (canvas_size - nh) // 2), resized)
-
-tmp = Path(tempfile.mkdtemp())
-try:
-    iconset = tmp / "icon.iconset"
-    iconset.mkdir()
-    for size in (16, 32, 128, 256, 512):
-        canvas.resize((size, size), Image.Resampling.LANCZOS).save(iconset / f"icon_{size}x{size}.png")
-        d = size * 2
-        canvas.resize((d, d), Image.Resampling.LANCZOS).save(iconset / f"icon_{size}x{size}@2x.png")
-    subprocess.run(["iconutil", "-c", "icns", str(iconset), "-o", str(out_path)], check=True)
-finally:
-    shutil.rmtree(tmp)
-PY
+if [[ -d "$ROOT_DIR/assets/rustmusic.icon" ]] && xcrun --find actool >/dev/null 2>&1; then
+  if [[ ! -f "$ROOT_DIR/assets/Assets.car" || ! -f "$ROOT_DIR/assets/icon.icns" ]]; then
+    echo "Compiling assets/rustmusic.icon with actool..."
+    TMP_ICON_OUT="$(mktemp -d)"
+    xcrun actool "$ROOT_DIR/assets/rustmusic.icon" \
+      --compile "$TMP_ICON_OUT" \
+      --platform macosx \
+      --minimum-deployment-target 11.0 \
+      --app-icon rustmusic \
+      --output-partial-info-plist "$TMP_ICON_OUT/partial.plist" >/dev/null
+    cp "$TMP_ICON_OUT/Assets.car" "$ROOT_DIR/assets/Assets.car"
+    cp "$TMP_ICON_OUT/rustmusic.icns" "$ROOT_DIR/assets/icon.icns"
+    rm -rf "$TMP_ICON_OUT"
+  fi
 fi
 
 echo "Packaging ${APP_DIR}..."
@@ -54,7 +35,10 @@ rm -rf "$APP_DIR"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
 cp "$ROOT_DIR/target/release/${BIN_NAME}" "$MACOS_DIR/${BIN_NAME}"
-cp "$ROOT_DIR/assets/icon.icns" "$RESOURCES_DIR/AppIcon.icns"
+cp "$ROOT_DIR/assets/icon.icns" "$RESOURCES_DIR/rustmusic.icns"
+if [[ -f "$ROOT_DIR/assets/Assets.car" ]]; then
+  cp "$ROOT_DIR/assets/Assets.car" "$RESOURCES_DIR/Assets.car"
+fi
 
 cat > "$CONTENTS_DIR/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -68,7 +52,9 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
     <key>CFBundleExecutable</key>
     <string>${BIN_NAME}</string>
     <key>CFBundleIconFile</key>
-    <string>AppIcon</string>
+    <string>rustmusic</string>
+    <key>CFBundleIconName</key>
+    <string>rustmusic</string>
     <key>CFBundleIdentifier</key>
     <string>${BUNDLE_ID}</string>
     <key>CFBundleInfoDictionaryVersion</key>
