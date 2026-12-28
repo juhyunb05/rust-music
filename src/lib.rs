@@ -156,6 +156,157 @@ pub fn slog(msg: &str) {
     }
 }
 
+const CRASH_LOG_FILE: &str = "crash.log";
+const RUNNING_MARKER_FILE: &str = "session.running";
+
+fn utc_timestamp(now: std::time::SystemTime) -> String {
+    let secs = now
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let sod = secs % 86_400;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + if month <= 2 { 1 } else { 0 };
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} UTC",
+        sod / 3600,
+        (sod % 3600) / 60,
+        sod % 60
+    )
+}
+
+fn crash_record(dir: &std::path::Path, kind: &str, body: &str) {
+    use std::io::Write;
+    let _ = std::fs::create_dir_all(dir);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(CRASH_LOG_FILE))
+    {
+        let _ = writeln!(
+            f,
+            "\n===== {kind} | {} =====",
+            utc_timestamp(std::time::SystemTime::now())
+        );
+        let _ = writeln!(f, "{body}");
+    }
+}
+
+fn append_startup_tail(dir: &std::path::Path, body: &mut String) {
+    let Ok(text) = std::fs::read_to_string(dir.join("startup.log")) else {
+        return;
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(40);
+    if start < lines.len() {
+        body.push_str("--- previous startup.log tail ---\n");
+        for line in &lines[start..] {
+            body.push_str(line);
+            body.push('\n');
+        }
+    }
+}
+
+fn running_marker_path(dir: &std::path::Path) -> std::path::PathBuf {
+    dir.join(RUNNING_MARKER_FILE)
+}
+
+fn write_running_marker(dir: &std::path::Path) {
+    let started = std::time::SystemTime::now();
+    let unix = started
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let content = format!(
+        "pid={}\nstarted_unix={unix}\nstarted_utc={}\n",
+        std::process::id(),
+        utc_timestamp(started)
+    );
+    let _ = std::fs::write(running_marker_path(dir), content);
+}
+
+fn marker_is_current_process(dir: &std::path::Path) -> bool {
+    let pid_line = format!("pid={}", std::process::id());
+    std::fs::read_to_string(running_marker_path(dir))
+        .map(|s| s.lines().any(|l| l.trim() == pid_line))
+        .unwrap_or(false)
+}
+
+fn check_previous_session(dir: &std::path::Path) {
+    let Ok(prev) = std::fs::read_to_string(running_marker_path(dir)) else {
+        return;
+    };
+    let mut body = String::from(
+        "reason: previous session ended without a normal window close\n--- previous session ---\n",
+    );
+    body.push_str(prev.trim_end());
+    body.push('\n');
+    append_startup_tail(dir, &mut body);
+    crash_record(dir, "ABNORMAL EXIT", &body);
+}
+
+/// Starts session tracking and installs a panic hook that appends to `<app_data_dir>/crash.log`.
+pub fn install_crash_logging() {
+    let dir = app_data_dir();
+    check_previous_session(&dir);
+    write_running_marker(&dir);
+    let previous_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "non-string panic payload".to_string());
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown".to_string());
+        let thread = std::thread::current();
+        let body = format!(
+            "pid={}\nthread={:?} ({})\nlocation={location}\nmessage={payload}\nbacktrace:\n{}",
+            std::process::id(),
+            thread.id(),
+            thread.name().unwrap_or("<unnamed>"),
+            std::backtrace::Backtrace::force_capture()
+        );
+        crash_record(&app_data_dir(), "PANIC", &body);
+        previous_hook(info);
+    }));
+}
+
+/// Removes the running marker after a normal window close.
+pub fn mark_clean_exit() {
+    mark_clean_exit_in(&app_data_dir());
+}
+
+fn mark_clean_exit_in(dir: &std::path::Path) {
+    if marker_is_current_process(dir) {
+        let _ = std::fs::remove_file(running_marker_path(dir));
+    }
+}
+
+/// Records a fatal startup/event-loop error that never reached a normal close.
+pub fn record_abnormal_exit(reason: &str) {
+    let dir = app_data_dir();
+    crash_record(
+        &dir,
+        "ABNORMAL EXIT",
+        &format!("reason: {reason}\npid={}\n", std::process::id()),
+    );
+    if marker_is_current_process(&dir) {
+        let _ = std::fs::remove_file(running_marker_path(&dir));
+    }
+}
+
 /// Time from OS process creation to now (includes exe load + AV scan before main).
 #[cfg(target_os = "windows")]
 fn loader_elapsed() -> Option<std::time::Duration> {
@@ -556,8 +707,9 @@ fn create_app(cc: &eframe::CreationContext<'_>) -> Result<Box<dyn eframe::App>, 
 /// Desktop entry point (Windows, macOS, Linux).
 pub fn run_desktop() -> eframe::Result<()> {
     migrate_legacy_data();
-    cloud::cleanup_temp_cache();
     PROC_START.set(Instant::now()).ok();
+    install_crash_logging();
+    cloud::cleanup_temp_cache();
     if let Some(d) = loader_elapsed() {
         slog(&format!("main entry (process creation -> main: {d:?})"));
     } else {
@@ -586,11 +738,18 @@ pub fn run_desktop() -> eframe::Result<()> {
     slog("viewport ready");
     let options = eframe::NativeOptions {
         viewport,
-        renderer: eframe::Renderer::Wgpu,
+        // Windows sleep/display-off and GPU driver resets can invalidate the wgpu device;
+        // the OpenGL backend recovers without terminating the process.
+        renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
 
-    eframe::run_native("Rust Music", options, Box::new(create_app))
+    let result = eframe::run_native("Rust Music", options, Box::new(create_app));
+    match &result {
+        Ok(()) => mark_clean_exit(),
+        Err(e) => record_abnormal_exit(&format!("eframe::run_native failed: {e}")),
+    }
+    result
 }
 
 /// Android entry point invoked by `GameActivity` (`librustmusic.so`).
@@ -658,5 +817,40 @@ mod tests {
         );
         assert!(!old.exists());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn abnormal_exit_is_logged_and_clean_exit_clears_marker() {
+        let dir = std::env::temp_dir().join(format!("rustmusic_crash_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("startup.log"), "old line 1\nold line 2\n").unwrap();
+        std::fs::write(
+            running_marker_path(&dir),
+            "pid=424242\nstarted_unix=1798303408\nstarted_utc=2026-12-27 01:43:28 UTC\n",
+        )
+        .unwrap();
+
+        check_previous_session(&dir);
+
+        let log = std::fs::read_to_string(dir.join(CRASH_LOG_FILE)).unwrap();
+        assert!(log.contains("ABNORMAL EXIT"));
+        assert!(log.contains("pid=424242"));
+        assert!(log.contains("old line 2"));
+
+        write_running_marker(&dir);
+        mark_clean_exit_in(&dir);
+        assert!(!running_marker_path(&dir).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn utc_timestamp_formats_epoch() {
+        let epoch = std::time::UNIX_EPOCH;
+        assert_eq!(utc_timestamp(epoch), "1970-01-01 00:00:00 UTC");
+        assert_eq!(
+            utc_timestamp(epoch + std::time::Duration::from_secs(1_798_303_408)),
+            "2026-12-26 16:43:28 UTC"
+        );
     }
 }

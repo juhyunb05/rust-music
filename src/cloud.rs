@@ -1,5 +1,6 @@
 use crate::config::{CloudSourceConfig, CloudSourceKind};
 use crate::metadata::{is_supported_audio_file, Track};
+pub use crate::metadata::now_unix_secs;
 use lofty::config::ParseOptions;
 use lofty::file::{AudioFile, TaggedFileExt};
 use lofty::probe::Probe;
@@ -70,13 +71,6 @@ pub struct GDriveTokens {
     pub expires_at: u64,
 }
 
-pub fn now_unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
 pub fn generate_source_id() -> String {
     let mut h = DefaultHasher::new();
     SystemTime::now().hash(&mut h);
@@ -141,10 +135,30 @@ pub fn is_cloud_mount_path(path: &Path) -> bool {
     MARKERS.iter().any(|m| norm.contains(m))
 }
 
+/// On Windows, virtual streaming drives like Google Drive for Desktop may not
+/// always expose Cloud Files placeholder attributes consistently, whereas
+/// OneDrive/iCloud/Dropbox hydrated files clear placeholder flags reliably.
+#[cfg(target_os = "windows")]
+fn is_virtual_streaming_mount_path(path: &Path) -> bool {
+    let norm = path.to_string_lossy().replace('\\', "/").to_lowercase();
+    const MARKERS: &[&str] = &["/google drive/", "/my drive/", "/내 드라이브/"];
+    MARKERS.iter().any(|m| norm.contains(m))
+}
+
 /// Returns true for local-looking files whose contents must NOT be eagerly read
 /// during scanning, thumbnailing, or background audio analysis.
 pub fn is_deferred_local_file(path: &Path) -> bool {
-    is_cloud_placeholder(path) || is_cloud_mount_path(path)
+    if is_cloud_placeholder(path) {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        is_virtual_streaming_mount_path(path)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        is_cloud_mount_path(path)
+    }
 }
 
 /// Build a lightweight Track stub using only `stat` metadata and path/filename
@@ -180,6 +194,7 @@ pub fn build_cloud_mount_stub_track(path: &Path) -> Track {
         format,
         file_size_bytes,
         modified_secs,
+        added_secs: now_unix_secs(),
         title,
         artist,
         album,
@@ -876,6 +891,7 @@ pub fn build_cloud_entry_stub(source: &CloudSourceConfig, entry: &CloudEntry) ->
         format,
         file_size_bytes: entry.file_size,
         modified_secs: entry.modified_secs,
+        added_secs: now_unix_secs(),
         title,
         artist,
         album: source.name.clone(),
@@ -1131,12 +1147,44 @@ fn parse_flac_blocks_into_track(bytes: &[u8], track: &mut Track) -> bool {
     found_any
 }
 
-/// Extract the first FLAC PICTURE image bytes directly from a header buffer.
+/// Parse a single FLAC PICTURE metadata block body (type 6).
+/// Returns `(picture_type, image_bytes)` and skips external URL references (`-->`).
+fn parse_flac_picture_block(d: &[u8]) -> Option<(u32, Vec<u8>)> {
+    if d.len() < 32 {
+        return None;
+    }
+    let pic_type = u32::from_be_bytes([d[0], d[1], d[2], d[3]]);
+    let mime_len = u32::from_be_bytes([d[4], d[5], d[6], d[7]]) as usize;
+    let p1 = 8usize.checked_add(mime_len)?;
+    if p1 + 4 > d.len() {
+        return None;
+    }
+    let mime = std::str::from_utf8(&d[8..p1]).unwrap_or("");
+    if mime == "-->" {
+        return None;
+    }
+    let desc_len = u32::from_be_bytes([d[p1], d[p1 + 1], d[p1 + 2], d[p1 + 3]]) as usize;
+    let p2 = p1.checked_add(4)?.checked_add(desc_len)?.checked_add(16)?;
+    if p2 + 4 > d.len() {
+        return None;
+    }
+    let img_len = u32::from_be_bytes([d[p2], d[p2 + 1], d[p2 + 2], d[p2 + 3]]) as usize;
+    let p3 = p2 + 4;
+    if img_len > 0 && p3.checked_add(img_len).is_some_and(|end| end <= d.len()) {
+        Some((pic_type, d[p3..p3 + img_len].to_vec()))
+    } else {
+        None
+    }
+}
+
+/// Extract embedded FLAC PICTURE image bytes from a header buffer, preferring
+/// `CoverFront` (picture type 3) when multiple picture blocks exist.
 fn extract_flac_picture_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
     if bytes.len() < 8 || &bytes[0..4] != b"fLaC" {
         return None;
     }
     let mut pos: usize = 4;
+    let mut fallback: Option<Vec<u8>> = None;
     while pos + 4 <= bytes.len() {
         let hdr = bytes[pos];
         let is_last = (hdr & 0x80) != 0;
@@ -1147,36 +1195,71 @@ fn extract_flac_picture_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
         let data_start = pos + 4;
         let data_end = data_start.saturating_add(block_len);
         if data_end > bytes.len() {
-            return None;
+            break;
         }
         if block_type == 6 {
-            let d = &bytes[data_start..data_end];
-            if d.len() < 32 {
-                return None;
+            if let Some((pic_type, img)) = parse_flac_picture_block(&bytes[data_start..data_end]) {
+                if pic_type == 3 {
+                    return Some(img);
+                }
+                if fallback.is_none() {
+                    fallback = Some(img);
+                }
             }
-            let mime_len = u32::from_be_bytes([d[4], d[5], d[6], d[7]]) as usize;
-            let p1 = 8usize.checked_add(mime_len)?;
-            if p1 + 4 > d.len() {
-                return None;
-            }
-            let desc_len = u32::from_be_bytes([d[p1], d[p1 + 1], d[p1 + 2], d[p1 + 3]]) as usize;
-            let p2 = p1.checked_add(4)?.checked_add(desc_len)?.checked_add(16)?;
-            if p2 + 4 > d.len() {
-                return None;
-            }
-            let img_len = u32::from_be_bytes([d[p2], d[p2 + 1], d[p2 + 2], d[p2 + 3]]) as usize;
-            let p3 = p2 + 4;
-            if p3 + img_len <= d.len() && img_len > 0 {
-                return Some(d[p3..p3 + img_len].to_vec());
-            }
-            return None;
         }
         if is_last {
             break;
         }
         pos = data_end;
     }
-    None
+    fallback
+}
+
+/// Stream only the metadata blocks of a local FLAC file to extract embedded
+/// PICTURE payloads without reading audio frames. `CoverFront` (type 3) is
+/// ordered first, and external URL (`-->`) pictures are skipped.
+pub fn extract_flac_pictures_from_file(path: &Path) -> Vec<Vec<u8>> {
+    use std::io::{Seek, SeekFrom};
+
+    const MAX_PICTURE_BLOCK_BYTES: usize = 32 * 1024 * 1024;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let mut magic = [0u8; 4];
+    if file.read_exact(&mut magic).is_err() || &magic != b"fLaC" {
+        return Vec::new();
+    }
+    let mut front: Vec<Vec<u8>> = Vec::new();
+    let mut others: Vec<Vec<u8>> = Vec::new();
+    loop {
+        let mut hdr = [0u8; 4];
+        if file.read_exact(&mut hdr).is_err() {
+            break;
+        }
+        let is_last = (hdr[0] & 0x80) != 0;
+        let block_type = hdr[0] & 0x7f;
+        let block_len = ((hdr[1] as usize) << 16) | ((hdr[2] as usize) << 8) | (hdr[3] as usize);
+        if block_type == 6 && block_len > 0 && block_len <= MAX_PICTURE_BLOCK_BYTES {
+            let mut buf = vec![0u8; block_len];
+            if file.read_exact(&mut buf).is_err() {
+                break;
+            }
+            if let Some((pic_type, img)) = parse_flac_picture_block(&buf) {
+                if pic_type == 3 {
+                    front.push(img);
+                } else {
+                    others.push(img);
+                }
+            }
+        } else if file.seek(SeekFrom::Current(block_len as i64)).is_err() {
+            break;
+        }
+        if is_last {
+            break;
+        }
+    }
+    front.extend(others);
+    front
 }
 
 /// Compute the end offset of the MP4/M4A `moov` atom when it appears before `mdat`
@@ -1382,6 +1465,7 @@ pub fn parse_cloud_track_metadata(
         format,
         file_size_bytes: entry.file_size,
         modified_secs: entry.modified_secs,
+        added_secs: now_unix_secs(),
         title: fallback_title,
         artist: fallback_artist,
         album: source.name.clone(),
@@ -1815,5 +1899,64 @@ mod tests {
         mp4.extend_from_slice(b"moov");
         mp4.extend_from_slice(&[0u8; 8]);
         assert_eq!(mp4_moov_end(&mp4), Some(199_121));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn deferred_local_file_allows_hydrated_onedrive_on_windows() {
+        let dir = std::env::temp_dir()
+            .join(format!("rustmusic_onedrive_test_{}", std::process::id()))
+            .join("OneDrive")
+            .join("Music");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("song.flac");
+        std::fs::write(&file, b"dummy").unwrap();
+
+        assert!(is_cloud_mount_path(&file));
+        assert!(!is_deferred_local_file(&file));
+        assert!(is_deferred_local_file(Path::new(
+            r"G:\내 드라이브\Music\IU - Lilac.flac"
+        )));
+
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn extracts_flac_cover_front_and_skips_url_picture() {
+        fn make_picture_block(pic_type: u32, mime: &str, data: &[u8], is_last: bool) -> Vec<u8> {
+            let mut body = Vec::new();
+            body.extend_from_slice(&pic_type.to_be_bytes());
+            body.extend_from_slice(&(mime.len() as u32).to_be_bytes());
+            body.extend_from_slice(mime.as_bytes());
+            body.extend_from_slice(&0u32.to_be_bytes()); // desc_len
+            body.extend_from_slice(&[0u8; 16]); // width, height, depth, colors
+            body.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            body.extend_from_slice(data);
+
+            let len = body.len();
+            let mut block = Vec::with_capacity(4 + len);
+            block.push(if is_last { 0x86 } else { 0x06 });
+            block.push(((len >> 16) & 0xff) as u8);
+            block.push(((len >> 8) & 0xff) as u8);
+            block.push((len & 0xff) as u8);
+            block.extend_from_slice(&body);
+            block
+        }
+
+        let mut flac = Vec::new();
+        flac.extend_from_slice(b"fLaC");
+        flac.extend_from_slice(&make_picture_block(3, "-->", b"https://example.com/a.jpg", false));
+        flac.extend_from_slice(&make_picture_block(0, "image/jpeg", b"OTHER_IMG", false));
+        flac.extend_from_slice(&make_picture_block(3, "image/png", b"FRONT_IMG", true));
+
+        let dir = std::env::temp_dir().join(format!("rustmusic_flac_pic_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("test.flac");
+        std::fs::write(&path, &flac).unwrap();
+
+        let pics = extract_flac_pictures_from_file(&path);
+        assert_eq!(pics, vec![b"FRONT_IMG".to_vec(), b"OTHER_IMG".to_vec()]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

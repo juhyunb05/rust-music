@@ -1397,6 +1397,7 @@ mod tests {
             format: "MP3".to_string(),
             file_size_bytes: 1000,
             modified_secs: 1,
+            added_secs: 1,
             title: title.to_string(),
             artist: artist.to_string(),
             album: album.to_string(),

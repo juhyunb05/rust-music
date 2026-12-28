@@ -6,8 +6,9 @@ use crate::config::{
     CloudSourceKind, RepeatMode, ThemeMode,
 };
 use crate::metadata::{
-    format_duration, library_cache_path, load_album_art_rgba, load_library_cache_streaming, matches_text_query,
-    rename_track_files, save_embedded_lyrics, save_library_cache_async, save_track_metadata,
+    format_duration, library_cache_path, load_album_art_rgba, load_library_cache_streaming,
+    load_playing_album_art_rgba, matches_text_query, now_unix_secs, rename_track_files,
+    save_embedded_lyrics, save_library_cache_async, save_track_metadata,
     scan_directories_async, EditableMetadata, ScanMessage, Track,
 };
 use crate::playlists::{
@@ -116,9 +117,52 @@ enum ActiveView {
     Artists,
     ArtistDetail(String),
     Likes,
-    WithSubtitles,
+    RecentAdded,
     Playlist(usize),
     Directories,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AddedWithin {
+    Day,
+    Week,
+    Month,
+    Year,
+    All,
+}
+
+impl AddedWithin {
+    const CHOICES: [Self; 5] = [Self::Day, Self::Week, Self::Month, Self::Year, Self::All];
+
+    fn label_key(self) -> &'static str {
+        match self {
+            Self::Day => "recent_1d",
+            Self::Week => "recent_7d",
+            Self::Month => "recent_1m",
+            Self::Year => "recent_1y",
+            Self::All => "recent_all",
+        }
+    }
+
+    fn includes(self, added_secs: u64, now_secs: u64) -> bool {
+        let max_age = match self {
+            Self::Day => 24 * 60 * 60,
+            Self::Week => 7 * 24 * 60 * 60,
+            Self::Month => 30 * 24 * 60 * 60,
+            Self::Year => 365 * 24 * 60 * 60,
+            Self::All => return true,
+        };
+        added_secs > 0 && now_secs.saturating_sub(added_secs) <= max_age
+    }
+}
+
+struct AlbumCard {
+    name: String,
+    album_artist: String,
+    artist: String,
+    rep_paths: Vec<PathBuf>,
+    count: usize,
+    primary: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,7 +193,6 @@ enum LyricsMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HistoryOp {
     Push,
-    MoveTo(usize),
     Keep,
 }
 
@@ -159,6 +202,7 @@ struct PlaybackHistory {
     cursor: Option<usize>,
 }
 
+#[allow(dead_code)]
 impl PlaybackHistory {
     const MAX_LEN: usize = 200;
 
@@ -202,6 +246,114 @@ impl PlaybackHistory {
             }
         }
         None
+    }
+}
+
+fn path_dedup_key(path: &Path) -> String {
+    if cfg!(windows) {
+        path.to_string_lossy().to_lowercase()
+    } else {
+        path.to_string_lossy().into_owned()
+    }
+}
+
+/// Fixed per-cycle permutation for shuffle playback: once shuffled, tracks play
+/// strictly in `order`, each track appears at most once per cycle, and the
+/// Queue panel renders `upcoming_paths()` verbatim.
+#[derive(Default)]
+struct ShuffleQueue {
+    order: Vec<PathBuf>,
+    cursor: Option<usize>,
+}
+
+impl ShuffleQueue {
+    fn build(&mut self, paths: Vec<PathBuf>, anchor: Option<&Path>, avoid_first: Option<&Path>) {
+        use rand::seq::SliceRandom;
+
+        let mut seen: HashSet<String> = HashSet::with_capacity(paths.len());
+        let mut unique: Vec<PathBuf> = Vec::with_capacity(paths.len());
+        for p in paths {
+            let key = path_dedup_key(&p);
+            if seen.insert(key) {
+                unique.push(p);
+            }
+        }
+
+        let mut rng = rand::thread_rng();
+        if let Some(a) = anchor {
+            unique.retain(|p| !paths_equal(p, a));
+            unique.shuffle(&mut rng);
+            let mut order = Vec::with_capacity(unique.len() + 1);
+            order.push(a.to_path_buf());
+            order.extend(unique);
+            self.order = order;
+            self.cursor = Some(0);
+        } else {
+            unique.shuffle(&mut rng);
+            if let Some(av) = avoid_first {
+                if unique.len() > 1 && paths_equal(&unique[0], av) {
+                    let swap_idx = rng.gen_range(1..unique.len());
+                    unique.swap(0, swap_idx);
+                }
+            }
+            self.cursor = if unique.is_empty() { None } else { Some(0) };
+            self.order = unique;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.order.clear();
+        self.cursor = None;
+    }
+
+    fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
+
+    fn set_cursor(&mut self, pos: usize) {
+        if pos < self.order.len() {
+            self.cursor = Some(pos);
+        }
+    }
+
+    fn first_candidate(&self, resolve: impl Fn(&Path) -> Option<usize>) -> Option<(usize, usize)> {
+        for (i, p) in self.order.iter().enumerate() {
+            if let Some(idx) = resolve(p) {
+                return Some((i, idx));
+            }
+        }
+        None
+    }
+
+    fn prev_candidate(&self, resolve: impl Fn(&Path) -> Option<usize>) -> Option<(usize, usize)> {
+        let cur = self.cursor?;
+        for i in (0..cur).rev() {
+            if let Some(idx) = resolve(&self.order[i]) {
+                return Some((i, idx));
+            }
+        }
+        None
+    }
+
+    fn next_candidate(&self, resolve: impl Fn(&Path) -> Option<usize>) -> Option<(usize, usize)> {
+        let start = self.cursor.map(|c| c + 1).unwrap_or(0);
+        for i in start..self.order.len() {
+            if let Some(idx) = resolve(&self.order[i]) {
+                return Some((i, idx));
+            }
+        }
+        None
+    }
+
+    fn upcoming_start_pos(&self) -> usize {
+        self.cursor.map(|c| c + 1).unwrap_or(0)
+    }
+
+    fn upcoming_paths(&self) -> &[PathBuf] {
+        match self.cursor {
+            Some(c) => self.order.get(c + 1..).unwrap_or(&[]),
+            None => &self.order,
+        }
     }
 }
 
@@ -261,11 +413,15 @@ pub struct MusicPlayerApp {
     sort_asc: bool,
     // Album opened inside the artist detail page (name, album artist); None = album shelf
     artist_open_album: Option<(String, String)>,
+    recent_added_range: AddedWithin,
+    recent_added_albums: bool,
+    album_detail_from_recent: bool,
 
     // Selection & playback tracking
     selected_track_idx: Option<usize>,
     playing_track_idx: Option<usize>,
     play_history: PlaybackHistory,
+    shuffle_queue: ShuffleQueue,
     selected_dir_idx: Option<usize>,
 
     // High-res Now Playing cover art
@@ -491,9 +647,13 @@ impl MusicPlayerApp {
             sort_col: SortColumn::Title,
             sort_asc: true,
             artist_open_album: None,
+            recent_added_range: AddedWithin::All,
+            recent_added_albums: false,
+            album_detail_from_recent: false,
             selected_track_idx: None,
             playing_track_idx: None,
             play_history: PlaybackHistory::default(),
+            shuffle_queue: ShuffleQueue::default(),
             selected_dir_idx: None,
             album_art: None,
             album_art_path: None,
@@ -766,7 +926,12 @@ impl MusicPlayerApp {
                                 .collect();
                             for t in &batch {
                                 if let Some(&idx) = pos_map.get(&t.path) {
-                                    self.tracks[idx] = t.clone();
+                                    let mut incoming = t.clone();
+                                    let prev_added = self.tracks[idx].effective_added_secs();
+                                    if prev_added > 0 {
+                                        incoming.added_secs = prev_added;
+                                    }
+                                    self.tracks[idx] = incoming;
                                     live_changed = true;
                                 } else {
                                     let idx = self.tracks.len();
@@ -855,6 +1020,9 @@ impl MusicPlayerApp {
                 }
             } else if size >= 512 {
                 // High-res now-playing cover: apply only if it's still the current track.
+                if tex.is_some() && matches!(self.art_cache.get(&path), Some(None)) {
+                    self.art_cache.remove(&path);
+                }
                 if self.album_art_path.as_ref() == Some(&path) {
                     self.album_art = tex;
                 }
@@ -1167,6 +1335,20 @@ impl MusicPlayerApp {
         None
     }
 
+    fn get_or_request_album_thumb(&mut self, paths: &[PathBuf]) -> Option<TextureHandle> {
+        for p in paths {
+            if let Some(Some(tex)) = self.art_cache.get(p) {
+                return Some(tex.clone());
+            }
+        }
+        for p in paths {
+            if !matches!(self.art_cache.get(p), Some(None)) {
+                return self.get_or_request_thumb(p);
+            }
+        }
+        None
+    }
+
     fn poll_lyrics_fetch(&mut self) {
         let mut completed: Option<LyricsFetchResult> = None;
         if let Some(ref rx) = self.lyrics_rx {
@@ -1318,13 +1500,27 @@ impl MusicPlayerApp {
                 })
                 .map(|(i, _)| i)
                 .collect(),
-            ActiveView::WithSubtitles => self
-                .tracks
-                .iter()
-                .enumerate()
-                .filter(|(_, t)| t.has_subtitles() && (q.is_empty() || t.matches_query(q)))
-                .map(|(i, _)| i)
-                .collect(),
+            ActiveView::RecentAdded => {
+                let now = now_unix_secs();
+                let mut indices: Vec<usize> = self
+                    .tracks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, t)| {
+                        self.recent_added_range.includes(t.effective_added_secs(), now)
+                            && (q.is_empty() || t.matches_query(q))
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                indices.sort_by(|&a, &b| {
+                    let ta = &self.tracks[a];
+                    let tb = &self.tracks[b];
+                    tb.effective_added_secs()
+                        .cmp(&ta.effective_added_secs())
+                        .then_with(|| ta.title.to_lowercase().cmp(&tb.title.to_lowercase()))
+                });
+                indices
+            }
             ActiveView::AlbumDetail(album_name, album_artist) => {
                 let mut indices: Vec<usize> = self
                     .tracks
@@ -1378,7 +1574,6 @@ impl MusicPlayerApp {
                 ActiveView::AllSongs
                     | ActiveView::Playlist(_)
                     | ActiveView::Likes
-                    | ActiveView::WithSubtitles
             )
         {
             indices.sort_by_key(|&i| !self.tracks[i].matches_title_query(q));
@@ -1447,30 +1642,65 @@ impl MusicPlayerApp {
         self.tracks.iter().position(|t| t.path == path)
     }
 
-    fn pick_random_filtered_index(&self) -> Option<usize> {
+    fn collect_paths_from_indices(&self, indices: &[usize]) -> Vec<PathBuf> {
+        indices
+            .iter()
+            .filter_map(|&i| self.tracks.get(i).map(|t| t.path.clone()))
+            .collect()
+    }
+
+    fn build_shuffle_queue_from_filtered(
+        &mut self,
+        anchor: Option<&Path>,
+        avoid_first: Option<&Path>,
+    ) {
+        let paths = self.collect_paths_from_indices(&self.filtered_indices);
+        self.shuffle_queue.build(paths, anchor, avoid_first);
+    }
+
+    fn ensure_shuffle_queue(&mut self) {
+        if self.config.shuffle && self.shuffle_queue.is_empty() && !self.filtered_indices.is_empty()
+        {
+            let anchor = self
+                .playing_track_idx
+                .and_then(|i| self.tracks.get(i))
+                .map(|t| t.path.clone());
+            self.build_shuffle_queue_from_filtered(anchor.as_deref(), None);
+        }
+    }
+
+    fn start_shuffled_playback(&mut self) {
         if self.filtered_indices.is_empty() {
-            return None;
+            return;
         }
-        let mut rng = rand::thread_rng();
-        if self.filtered_indices.len() > 1 {
-            if let Some(cur) = self.playing_track_idx {
-                if self.filtered_indices.contains(&cur) {
-                    let candidates: Vec<usize> = self
-                        .filtered_indices
-                        .iter()
-                        .copied()
-                        .filter(|&i| i != cur)
-                        .collect();
-                    if !candidates.is_empty() {
-                        return Some(candidates[rng.gen_range(0..candidates.len())]);
-                    }
-                }
-            }
+        self.config.shuffle = true;
+        self.config.save();
+        self.build_shuffle_queue_from_filtered(None, None);
+        if let Some((pos, idx)) = self
+            .shuffle_queue
+            .first_candidate(|p| self.find_track_idx_by_path(p))
+        {
+            self.shuffle_queue.set_cursor(pos);
+            self.play_track_with_history(idx, HistoryOp::Push);
         }
-        Some(self.filtered_indices[rng.gen_range(0..self.filtered_indices.len())])
+    }
+
+    fn play_from_shuffle_queue(&mut self, queue_pos: usize) {
+        let Some(path) = self.shuffle_queue.order.get(queue_pos).cloned() else {
+            return;
+        };
+        if let Some(idx) = self.find_track_idx_by_path(&path) {
+            self.shuffle_queue.set_cursor(queue_pos);
+            self.play_track_with_history(idx, HistoryOp::Push);
+        }
     }
 
     fn play_track_index(&mut self, idx: usize) {
+        if self.config.shuffle {
+            if let Some(anchor) = self.tracks.get(idx).map(|t| t.path.clone()) {
+                self.build_shuffle_queue_from_filtered(Some(&anchor), None);
+            }
+        }
         self.play_track_with_history(idx, HistoryOp::Push);
     }
 
@@ -1551,7 +1781,6 @@ impl MusicPlayerApp {
                 self.selected_track_idx = Some(idx);
                 match history_op {
                     HistoryOp::Push => self.play_history.push(track.path.clone()),
-                    HistoryOp::MoveTo(pos) => self.play_history.set_cursor(pos),
                     HistoryOp::Keep => {}
                 }
                 self.config.last_track_path = Some(track.path.clone());
@@ -1595,10 +1824,19 @@ impl MusicPlayerApp {
         } else {
             None
         };
-        if let Some(parsed) = hydrated {
+        if let Some(mut parsed) = hydrated {
             self.meta_hydrate_rx = None;
             if let Some(slot) = self.tracks.iter_mut().find(|t| paths_equal(&t.path, &parsed.path)) {
+                let prev_added = slot.effective_added_secs();
+                if prev_added > 0 {
+                    parsed.added_secs = prev_added;
+                }
                 *slot = parsed.clone();
+                self.art_cache.remove(&parsed.path);
+                self.art_pending.remove(&parsed.path);
+                if self.album_art_path.as_ref() == Some(&parsed.path) && self.album_art.is_none() {
+                    self.album_art_path = None;
+                }
                 if self.subtitles.lines.is_empty() {
                     self.subtitles =
                         load_subtitles_for_track(&parsed.path, parsed.embedded_lyrics.as_deref());
@@ -1684,7 +1922,9 @@ impl MusicPlayerApp {
     }
 
     fn play_next(&mut self, auto_advance: bool) {
-        if self.filtered_indices.is_empty() {
+        if self.filtered_indices.is_empty()
+            && !(self.config.shuffle && !self.shuffle_queue.is_empty())
+        {
             return;
         }
         if auto_advance && self.config.repeat_mode == RepeatMode::One {
@@ -1694,15 +1934,37 @@ impl MusicPlayerApp {
             }
         }
         if self.config.shuffle {
+            self.ensure_shuffle_queue();
             if let Some((next_pos, idx)) = self
-                .play_history
+                .shuffle_queue
                 .next_candidate(|p| self.find_track_idx_by_path(p))
             {
-                self.play_track_with_history(idx, HistoryOp::MoveTo(next_pos));
+                self.shuffle_queue.set_cursor(next_pos);
+                self.play_track_with_history(idx, HistoryOp::Push);
                 return;
             }
-            if let Some(pick_idx) = self.pick_random_filtered_index() {
-                self.play_track_with_history(pick_idx, HistoryOp::Push);
+            if self.config.repeat_mode == RepeatMode::All {
+                let pool = if !self.shuffle_queue.is_empty() {
+                    self.shuffle_queue.order.clone()
+                } else {
+                    self.collect_paths_from_indices(&self.filtered_indices)
+                };
+                let current_path = self
+                    .playing_track_idx
+                    .and_then(|i| self.tracks.get(i))
+                    .map(|t| t.path.clone());
+                self.shuffle_queue.build(pool, None, current_path.as_deref());
+                if let Some((pos, idx)) = self
+                    .shuffle_queue
+                    .first_candidate(|p| self.find_track_idx_by_path(p))
+                {
+                    self.shuffle_queue.set_cursor(pos);
+                    self.play_track_with_history(idx, HistoryOp::Push);
+                } else {
+                    self.audio.stop();
+                }
+            } else {
+                self.audio.stop();
             }
             return;
         }
@@ -1743,7 +2005,9 @@ impl MusicPlayerApp {
     fn poll_media_keys(&mut self) {}
 
     fn play_prev(&mut self) {
-        if self.filtered_indices.is_empty() {
+        if self.filtered_indices.is_empty()
+            && !(self.config.shuffle && !self.shuffle_queue.is_empty())
+        {
             return;
         }
         if self.audio.position_secs() > 3.0 {
@@ -1755,21 +2019,19 @@ impl MusicPlayerApp {
             }
         }
         if self.config.shuffle {
+            self.ensure_shuffle_queue();
             if let Some((prev_pos, idx)) = self
-                .play_history
+                .shuffle_queue
                 .prev_candidate(|p| self.find_track_idx_by_path(p))
             {
-                self.play_track_with_history(idx, HistoryOp::MoveTo(prev_pos));
+                self.shuffle_queue.set_cursor(prev_pos);
+                self.play_track_with_history(idx, HistoryOp::Push);
                 return;
             }
             if let Some(idx) = self.playing_track_idx {
                 if self.audio.seek(0.0).is_err() {
                     self.play_track_with_history(idx, HistoryOp::Keep);
                 }
-                return;
-            }
-            if let Some(pick_idx) = self.pick_random_filtered_index() {
-                self.play_track_with_history(pick_idx, HistoryOp::Push);
             }
             return;
         }
@@ -1787,10 +2049,11 @@ impl MusicPlayerApp {
         match self.audio.state() {
             PlaybackState::Playing | PlaybackState::Paused => self.audio.toggle_play_pause(),
             PlaybackState::Stopped => {
-                if let Some(idx) = self
-                    .selected_track_idx
-                    .or_else(|| self.filtered_indices.first().copied())
-                {
+                if let Some(idx) = self.selected_track_idx {
+                    self.play_track_index(idx);
+                } else if self.config.shuffle {
+                    self.start_shuffled_playback();
+                } else if let Some(idx) = self.filtered_indices.first().copied() {
                     self.play_track_index(idx);
                 }
             }
@@ -1839,7 +2102,7 @@ impl MusicPlayerApp {
             if let Some(path) = current_path {
                 let rtx = self.art_res_tx.clone();
                 std::thread::spawn(move || {
-                    let rgba = load_album_art_rgba(&path, 512);
+                    let rgba = load_playing_album_art_rgba(&path, 512);
                     let _ = rtx.send((path, 512, rgba));
                 });
             }
@@ -1854,7 +2117,7 @@ impl MusicPlayerApp {
                     let rtx = self.art_res_tx.clone();
                     let path_clone = path.clone();
                     std::thread::spawn(move || {
-                        let rgba = load_album_art_rgba(&path_clone, 0);
+                        let rgba = load_playing_album_art_rgba(&path_clone, 0);
                         let _ = rtx.send((path_clone, 0, rgba));
                     });
                 }
@@ -1927,11 +2190,15 @@ impl MusicPlayerApp {
         }
 
         match res {
-            Ok(updated_track) => {
+            Ok(mut updated_track) => {
                 let cache_path = lrc_cache_file_for(&audio_path);
                 let _ = std::fs::remove_file(cache_path);
 
                 if idx < self.tracks.len() {
+                    let prev_added = self.tracks[idx].effective_added_secs();
+                    if prev_added > 0 {
+                        updated_track.added_secs = prev_added;
+                    }
                     self.tracks[idx] = updated_track.clone();
                 }
                 if self.editing_meta_path.as_ref() == Some(&audio_path) && !self.is_editing_meta {
@@ -2404,7 +2671,15 @@ impl MusicPlayerApp {
     /// Spacious Sidebar with Library Tabs, Likes, WMP Playlists & Management
     fn draw_sidebar(&mut self, ui: &mut Ui) {
         let theme = self.theme;
-        let sub_count = self.tracks.iter().filter(|t| t.has_subtitles()).count();
+        let recent_now = now_unix_secs();
+        let recent_count = self
+            .tracks
+            .iter()
+            .filter(|t| {
+                self.recent_added_range
+                    .includes(t.effective_added_secs(), recent_now)
+            })
+            .count();
         let liked_count = self.config.liked_paths.len();
         let album_count = self
             .tracks
@@ -2488,10 +2763,13 @@ impl MusicPlayerApp {
                     Icon::Album,
                     self.tr("nav_albums"),
                     Some(album_count.to_string()),
-                    matches!(self.active_view, ActiveView::Albums | ActiveView::AlbumDetail(..)),
+                    self.active_view == ActiveView::Albums
+                        || (matches!(self.active_view, ActiveView::AlbumDetail(..))
+                            && !self.album_detail_from_recent),
                 )
                 .clicked()
                 {
+                    self.album_detail_from_recent = false;
                     self.active_view = ActiveView::Albums;
                     self.rebuild_filter();
                 }
@@ -2527,14 +2805,16 @@ impl MusicPlayerApp {
                 if ui_kit::sidebar_nav_item(
                     ui,
                     theme,
-                    Icon::Lyrics,
-                    self.tr("nav_with_lyrics"),
-                    Some(sub_count.to_string()),
-                    self.active_view == ActiveView::WithSubtitles,
+                    Icon::Clock,
+                    self.tr("nav_recent_added"),
+                    Some(recent_count.to_string()),
+                    self.active_view == ActiveView::RecentAdded
+                        || (matches!(self.active_view, ActiveView::AlbumDetail(..))
+                            && self.album_detail_from_recent),
                 )
                 .clicked()
                 {
-                    self.active_view = ActiveView::WithSubtitles;
+                    self.active_view = ActiveView::RecentAdded;
                     self.rebuild_filter();
                 }
 
@@ -2711,8 +2991,8 @@ impl MusicPlayerApp {
                     None,
                 );
             }
-            ActiveView::WithSubtitles => {
-                self.draw_collection_songs(&mut content_ui, self.tr("nav_with_lyrics"), None, None);
+            ActiveView::RecentAdded => {
+                self.draw_recent_added_view(&mut content_ui);
             }
             ActiveView::Playlist(pl_idx) => {
                 self.draw_playlist_view(&mut content_ui, pl_idx);
@@ -3810,11 +4090,7 @@ impl MusicPlayerApp {
                     )
                     .clicked()
                     {
-                        self.config.shuffle = true;
-                        self.config.save();
-                        let mut rng = rand::thread_rng();
-                        let pick = rng.gen_range(0..self.filtered_indices.len());
-                        self.play_track_index(self.filtered_indices[pick]);
+                        self.start_shuffled_playback();
                     }
                     if ui_kit::button(
                         ui,
@@ -3896,6 +4172,238 @@ impl MusicPlayerApp {
         self.draw_track_table(ui, playlist_idx, "collection_songs_scroll");
     }
 
+    fn draw_recent_added_view(&mut self, ui: &mut Ui) {
+        let theme = self.theme;
+        let track_count = self.filtered_indices.len();
+        let album_count = if self.recent_added_albums {
+            let mut keys = HashSet::new();
+            for &i in &self.filtered_indices {
+                if let Some(t) = self.tracks.get(i) {
+                    let (alb, aa) = t.album_identity();
+                    keys.insert((alb.to_string(), aa.to_string()));
+                }
+            }
+            keys.len()
+        } else {
+            0
+        };
+        let summary = if self.recent_added_albums {
+            self.tr("albums_count")
+                .replace("{count}", &album_count.to_string())
+        } else {
+            self.tr("summary_count")
+                .replace("{count}", &track_count.to_string())
+                .replace("{extra}", self.tr(self.recent_added_range.label_key()))
+        };
+
+        ui.add_space(16.0);
+        let mut play_all_req = false;
+        let mut shuffle_req = false;
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.label(
+                    egui::RichText::new(self.tr("nav_recent_added"))
+                        .size(22.0)
+                        .strong()
+                        .color(theme.text_primary),
+                );
+                ui.label(
+                    egui::RichText::new(summary)
+                        .size(12.0)
+                        .color(theme.text_secondary),
+                );
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if !self.filtered_indices.is_empty() {
+                    if ui_kit::button(
+                        ui,
+                        theme,
+                        self.tr("tip_shuffle"),
+                        Some(Icon::Shuffle),
+                        ButtonVariant::Secondary,
+                        32.0,
+                    )
+                    .clicked()
+                    {
+                        shuffle_req = true;
+                    }
+                    if ui_kit::button(
+                        ui,
+                        theme,
+                        self.tr("btn_play"),
+                        Some(Icon::Play),
+                        ButtonVariant::Primary,
+                        32.0,
+                    )
+                    .clicked()
+                    {
+                        play_all_req = true;
+                    }
+                }
+            });
+        });
+
+        ui.add_space(6.0);
+        let mut selected_range: Option<AddedWithin> = None;
+        let mut selected_albums: Option<bool> = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            for choice in AddedWithin::CHOICES {
+                let selected = choice == self.recent_added_range;
+                let variant = if selected {
+                    ButtonVariant::Primary
+                } else {
+                    ButtonVariant::Secondary
+                };
+                if ui_kit::button(ui, theme, self.tr(choice.label_key()), None, variant, 28.0)
+                    .clicked()
+                {
+                    selected_range = Some(choice);
+                }
+            }
+            ui.add_space(10.0);
+            for (albums, key) in [
+                (false, "recent_view_songs"),
+                (true, "recent_view_albums"),
+            ] {
+                let selected = albums == self.recent_added_albums;
+                let variant = if selected {
+                    ButtonVariant::Primary
+                } else {
+                    ButtonVariant::Secondary
+                };
+                if ui_kit::button(ui, theme, self.tr(key), None, variant, 28.0).clicked() {
+                    selected_albums = Some(albums);
+                }
+            }
+        });
+        if let Some(range) = selected_range {
+            if range != self.recent_added_range {
+                self.recent_added_range = range;
+                self.rebuild_filter();
+            }
+        }
+        if let Some(albums) = selected_albums {
+            self.recent_added_albums = albums;
+        }
+        if shuffle_req {
+            self.start_shuffled_playback();
+        }
+        if play_all_req && !self.filtered_indices.is_empty() {
+            let target = self
+                .selected_track_idx
+                .filter(|idx| self.filtered_indices.contains(idx))
+                .unwrap_or(self.filtered_indices[0]);
+            self.play_track_index(target);
+        }
+        ui.add_space(6.0);
+
+        if self.tracks.is_empty() && !self.is_scanning {
+            ui.add_space(70.0);
+            ui.vertical_centered(|ui| {
+                let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
+                ui.painter()
+                    .rect_filled(ic_r, CornerRadius::same(12), theme.hover_fill);
+                ui_kit::paint_icon(
+                    ui.painter(),
+                    ic_r.center(),
+                    22.0,
+                    Icon::MusicNote,
+                    theme.text_muted,
+                );
+                ui.add_space(12.0);
+                ui.label(
+                    egui::RichText::new(self.tr("empty_library"))
+                        .size(16.0)
+                        .strong()
+                        .color(theme.text_primary),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(self.tr("empty_library_sub"))
+                        .size(12.5)
+                        .color(theme.text_secondary),
+                );
+                ui.add_space(16.0);
+                if ui_kit::button(
+                    ui,
+                    theme,
+                    self.tr("btn_add_folder"),
+                    Some(Icon::Plus),
+                    ButtonVariant::Primary,
+                    34.0,
+                )
+                .clicked()
+                {
+                    self.add_directory();
+                }
+            });
+            return;
+        }
+
+        if self.filtered_indices.is_empty() {
+            ui.add_space(50.0);
+            ui.vertical_centered(|ui| {
+                let empty_key = if self.recent_added_albums {
+                    "empty_albums"
+                } else {
+                    "empty_filtered"
+                };
+                ui.label(
+                    egui::RichText::new(self.tr(empty_key))
+                        .size(14.0)
+                        .color(theme.text_muted),
+                );
+            });
+            return;
+        }
+
+        if self.recent_added_albums {
+            self.draw_recent_added_albums(ui);
+        } else {
+            self.draw_track_table(ui, None, "recent_added_scroll");
+        }
+    }
+
+    fn draw_recent_added_albums(&mut self, ui: &mut Ui) {
+        let lang = self.lang();
+        let mut cards: Vec<AlbumCard> = Vec::new();
+        let mut index_by_album: HashMap<(String, String), usize> = HashMap::new();
+        for &i in &self.filtered_indices {
+            let Some(t) = self.tracks.get(i) else {
+                continue;
+            };
+            let (alb, aa) = t.album_identity();
+            let key = (alb.to_string(), aa.to_string());
+            if let Some(&pos) = index_by_album.get(&key) {
+                let card = &mut cards[pos];
+                card.count += 1;
+                if card.rep_paths.len() < 8 {
+                    card.rep_paths.push(t.path.clone());
+                }
+            } else {
+                index_by_album.insert(key, cards.len());
+                cards.push(AlbumCard {
+                    name: alb.to_string(),
+                    album_artist: aa.to_string(),
+                    artist: Self::track_artist_label(t, lang).to_string(),
+                    rep_paths: vec![t.path.clone()],
+                    count: 1,
+                    primary: false,
+                });
+            }
+        }
+        if let Some((name, album_artist)) =
+            self.draw_album_grid(ui, &cards, "recent_albums_grid_scroll")
+        {
+            self.album_detail_from_recent = true;
+            self.active_view = ActiveView::AlbumDetail(name, album_artist);
+            self.rebuild_filter();
+        }
+    }
+
     fn draw_playlist_view(&mut self, ui: &mut Ui, pl_idx: usize) {
         let Some(pl) = self.playlists.get(pl_idx).cloned() else {
             self.active_view = ActiveView::AllSongs;
@@ -3917,16 +4425,7 @@ impl MusicPlayerApp {
         let theme = self.theme;
         let q = self.search_query.trim().to_string();
 
-        struct AlbumGroup {
-            name: String,
-            album_artist: String,
-            artist: String,
-            rep_path: PathBuf,
-            count: usize,
-            primary: bool,
-        }
-
-        let mut map: BTreeMap<(String, String), AlbumGroup> = BTreeMap::new();
+        let mut map: BTreeMap<(String, String), AlbumCard> = BTreeMap::new();
         for t in &self.tracks {
             if !q.is_empty() && !t.matches_query(&q) {
                 continue;
@@ -3939,18 +4438,21 @@ impl MusicPlayerApp {
                 .and_modify(|g| {
                     g.count += 1;
                     g.primary |= primary;
+                    if g.rep_paths.len() < 8 {
+                        g.rep_paths.push(t.path.clone());
+                    }
                 })
-                .or_insert_with(|| AlbumGroup {
+                .or_insert_with(|| AlbumCard {
                     name: alb.to_string(),
                     album_artist: aa.to_string(),
                     artist: art,
-                    rep_path: t.path.clone(),
+                    rep_paths: vec![t.path.clone()],
                     count: 1,
                     primary,
                 });
         }
 
-        let mut groups: Vec<AlbumGroup> = map.into_values().collect();
+        let mut groups: Vec<AlbumCard> = map.into_values().collect();
         if !q.is_empty() {
             groups.sort_by_key(|g| !g.primary);
         }
@@ -3986,6 +4488,20 @@ impl MusicPlayerApp {
             return;
         }
 
+        if let Some((name, album_artist)) = self.draw_album_grid(ui, &groups, "albums_grid_scroll") {
+            self.album_detail_from_recent = false;
+            self.active_view = ActiveView::AlbumDetail(name, album_artist);
+            self.rebuild_filter();
+        }
+    }
+
+    fn draw_album_grid(
+        &mut self,
+        ui: &mut Ui,
+        groups: &[AlbumCard],
+        scroll_id: &str,
+    ) -> Option<(String, String)> {
+        let theme = self.theme;
         let avail_w = ui.available_width();
         let gap = 14.0;
         let cols = ((avail_w + gap) / 172.0).floor().max(2.0) as usize;
@@ -3997,7 +4513,7 @@ impl MusicPlayerApp {
 
         let mut band = Self::band_ui(ui, 20.0);
         let albums_out = ScrollArea::vertical()
-            .id_salt("albums_grid_scroll")
+            .id_salt(scroll_id)
             .auto_shrink([false, false])
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
             .show(&mut band, |ui| {
@@ -4006,7 +4522,7 @@ impl MusicPlayerApp {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
                         for g in chunk {
-                            let tex = self.get_or_request_thumb(&g.rep_path);
+                            let tex = self.get_or_request_album_thumb(&g.rep_paths);
                             let (card_rect, resp) =
                                 ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
                             if ui.is_rect_visible(card_rect) {
@@ -4066,27 +4582,33 @@ impl MusicPlayerApp {
             });
 
         self.paint_scroll_fades(ui, &albums_out, theme.bg_surface, 0.0, 0.0);
-
-        if let Some((name, album_artist)) = opened_album {
-            self.active_view = ActiveView::AlbumDetail(name, album_artist);
-            self.rebuild_filter();
-        }
+        opened_album
     }
 
     fn draw_album_detail_view(&mut self, ui: &mut Ui, album_name: &str) {
         let theme = self.theme;
         ui.add_space(16.0);
+        let back_label = if self.album_detail_from_recent {
+            self.tr("nav_recent_added")
+        } else {
+            self.tr("btn_back_albums")
+        };
         if ui_kit::button(
             ui,
             theme,
-            self.tr("btn_back_albums"),
+            back_label,
             Some(Icon::ChevronLeft),
             ButtonVariant::Ghost,
             28.0,
         )
         .clicked()
         {
-            self.active_view = ActiveView::Albums;
+            self.active_view = if self.album_detail_from_recent {
+                ActiveView::RecentAdded
+            } else {
+                ActiveView::Albums
+            };
+            self.album_detail_from_recent = false;
             self.rebuild_filter();
             return;
         }
@@ -4096,11 +4618,12 @@ impl MusicPlayerApp {
     /// Album header + track table, shared by the Albums tab and the artist page.
     fn draw_album_detail_content(&mut self, ui: &mut Ui, album_name: &str) {
         let theme = self.theme;
-        let rep_path = self
+        let rep_paths: Vec<PathBuf> = self
             .filtered_indices
-            .first()
-            .and_then(|&i| self.tracks.get(i))
-            .map(|t| t.path.clone());
+            .iter()
+            .take(8)
+            .filter_map(|&i| self.tracks.get(i).map(|t| t.path.clone()))
+            .collect();
         let artist_name = self
             .filtered_indices
             .first()
@@ -4108,9 +4631,7 @@ impl MusicPlayerApp {
             .map(|t| Self::track_artist_label(t, self.lang()).to_string())
             .unwrap_or_default();
 
-        let tex = rep_path
-            .as_ref()
-            .and_then(|p| self.get_or_request_thumb(p));
+        let tex = self.get_or_request_album_thumb(&rep_paths);
 
         let mut open_artist_req: Option<String> = None;
         ui.horizontal(|ui| {
@@ -4182,11 +4703,7 @@ impl MusicPlayerApp {
                         )
                         .clicked()
                         {
-                            self.config.shuffle = true;
-                            self.config.save();
-                            let mut rng = rand::thread_rng();
-                            let pick = rng.gen_range(0..self.filtered_indices.len());
-                            self.play_track_index(self.filtered_indices[pick]);
+                            self.start_shuffled_playback();
                         }
                     }
                 });
@@ -4197,6 +4714,7 @@ impl MusicPlayerApp {
         self.draw_track_table(ui, None, "album_detail_scroll");
 
         if let Some(name) = open_artist_req {
+            self.album_detail_from_recent = false;
             self.active_view = ActiveView::ArtistDetail(name);
             self.artist_open_album = None;
             self.rebuild_filter();
@@ -4453,11 +4971,7 @@ impl MusicPlayerApp {
                         )
                         .clicked()
                         {
-                            self.config.shuffle = true;
-                            self.config.save();
-                            let mut rng = rand::thread_rng();
-                            let pick = rng.gen_range(0..self.filtered_indices.len());
-                            self.play_track_index(self.filtered_indices[pick]);
+                            self.start_shuffled_playback();
                         }
                     }
                 });
@@ -4469,7 +4983,7 @@ impl MusicPlayerApp {
             name: String,
             album_artist: String,
             artist: String,
-            rep_path: PathBuf,
+            rep_paths: Vec<PathBuf>,
             count: usize,
             year: Option<u32>,
         }
@@ -4485,6 +4999,9 @@ impl MusicPlayerApp {
                     if t.year > g.year {
                         g.year = t.year;
                     }
+                    if g.rep_paths.len() < 8 {
+                        g.rep_paths.push(t.path.clone());
+                    }
                 }
                 None => {
                     albums.insert(
@@ -4493,7 +5010,7 @@ impl MusicPlayerApp {
                             name: alb.to_string(),
                             album_artist: aa.to_string(),
                             artist: Self::track_artist_label(t, self.lang()).to_string(),
-                            rep_path: t.path.clone(),
+                            rep_paths: vec![t.path.clone()],
                             count: 1,
                             year: t.year,
                         },
@@ -4531,7 +5048,7 @@ impl MusicPlayerApp {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 12.0;
                         for g in albums.iter() {
-                            let tex = self.get_or_request_thumb(&g.rep_path);
+                            let tex = self.get_or_request_album_thumb(&g.rep_paths);
                             let (rect, resp) =
                                 ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
                             if ui.is_rect_visible(rect) {
@@ -4591,7 +5108,7 @@ impl MusicPlayerApp {
         let theme = self.theme;
         let total_w = ui.available_width();
         let compact_rows = total_w < 580.0;
-        let show_num = !matches!(self.active_view, ActiveView::AllSongs);
+        let show_num = !matches!(self.active_view, ActiveView::AllSongs | ActiveView::RecentAdded);
         let w_art = if compact_rows { 48.0 } else { 32.0 };
         let w_num = if !compact_rows && show_num { 36.0 } else { 0.0 };
         let w_like = if compact_rows { 36.0 } else { 30.0 };
@@ -4603,9 +5120,9 @@ impl MusicPlayerApp {
         let w_artist = flex * 0.28;
         let w_album = flex * 0.28;
 
-        let fixed_album_order = matches!(self.active_view, ActiveView::AlbumDetail(..));
-        let cur_sort_col = if fixed_album_order { SortColumn::TrackNum } else { self.sort_col };
-        let cur_sort_asc = if fixed_album_order { true } else { self.sort_asc };
+        let fixed_order = matches!(self.active_view, ActiveView::AlbumDetail(..) | ActiveView::RecentAdded);
+        let cur_sort_col = if fixed_order { SortColumn::TrackNum } else { self.sort_col };
+        let cur_sort_asc = if fixed_order { true } else { self.sort_asc };
         if !compact_rows {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
@@ -4618,44 +5135,44 @@ impl MusicPlayerApp {
                 };
                 ui.add_space(w_art);
                 if show_num
-                    && !fixed_album_order
+                    && !fixed_order
                     && ui_kit::column_header(ui, theme, "#", ind(SortColumn::TrackNum), w_num, false)
                         .clicked()
                 {
                     self.toggle_sort(SortColumn::TrackNum);
                 }
-                if !fixed_album_order
+                if !fixed_order
                     && ui_kit::column_header(ui, theme, self.tr("col_title"), ind(SortColumn::Title), w_title, false)
                         .clicked()
                 {
                     self.toggle_sort(SortColumn::Title);
                 }
-                if !fixed_album_order
+                if !fixed_order
                     && ui_kit::column_header(ui, theme, self.tr("nav_artists"), ind(SortColumn::Artist), w_artist, false)
                         .clicked()
                 {
                     self.toggle_sort(SortColumn::Artist);
                 }
-                if !fixed_album_order
+                if !fixed_order
                     && ui_kit::column_header(ui, theme, self.tr("nav_albums"), ind(SortColumn::Album), w_album, false)
                         .clicked()
                 {
                     self.toggle_sort(SortColumn::Album);
                 }
                 ui.add_space(w_like);
-                if !fixed_album_order
+                if !fixed_order
                     && ui_kit::column_header(ui, theme, self.tr("col_format"), ind(SortColumn::Format), w_fmt, false)
                         .clicked()
                 {
                     self.toggle_sort(SortColumn::Format);
                 }
-                if !fixed_album_order
+                if !fixed_order
                     && ui_kit::column_header(ui, theme, self.tr("chip_lyrics"), ind(SortColumn::Subtitle), w_sub, false)
                         .clicked()
                 {
                     self.toggle_sort(SortColumn::Subtitle);
                 }
-                if !fixed_album_order
+                if !fixed_order
                     && ui_kit::column_header(ui, theme, self.tr("col_duration"), ind(SortColumn::Duration), w_dur, true)
                         .clicked()
                 {
@@ -5081,240 +5598,605 @@ impl MusicPlayerApp {
 
     fn draw_directories_view(&mut self, ui: &mut Ui) {
         let theme = self.theme;
-        ui.add_space(16.0);
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.label(
-                    egui::RichText::new(self.tr("nav_folders"))
-                        .size(22.0)
-                        .strong()
-                        .color(theme.text_primary),
+        let mut add_folder = false;
+        let mut open_add_cloud = false;
+        let mut rescan = false;
+        let mut delete_dir = false;
+        let mut export_sync = false;
+        let mut import_sync = false;
+        let mut delete_cloud = false;
+
+        let title_folders = self.tr("nav_folders");
+        let sub_folders = self.tr("folders_sub");
+        let lbl_add_folder = self.tr("btn_add_folder2");
+        let lbl_add_cloud = self.tr("cloud_btn_add");
+        let lbl_rescan = self.tr("btn_rescan2");
+        let lbl_delete = self.tr("btn_delete");
+        let empty_folders = self.tr("empty_folders");
+        let badge_cloud_mount = self.tr("cloud_mount_badge");
+
+        let title_cloud = self.tr("cloud_section_title");
+        let sub_cloud = self.tr("cloud_section_sub");
+        let lbl_sync_export = self.tr("sync_btn_export");
+        let lbl_sync_import = self.tr("sync_btn_import");
+        let empty_cloud = self.tr("cloud_empty");
+
+        let band_w = if ui.available_width() < 500.0 { 12.0 } else { 20.0 };
+        let mut band = Self::band_ui(ui, band_w);
+        let dir_out = ScrollArea::vertical()
+            .id_salt("directories_scroll")
+            .auto_shrink([false, false])
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+            .show(&mut band, |ui| {
+                ui.add_space(16.0);
+                let avail_w = ui.available_width();
+
+                // Top section header: Folders
+                let folders_title_w = ui
+                    .painter()
+                    .layout_no_wrap(
+                        title_folders.to_string(),
+                        FontId::proportional(22.0),
+                        Color32::WHITE,
+                    )
+                    .size()
+                    .x
+                    + 14.0;
+                let mut top_btn_widths = vec![
+                    ui_kit::measure_button_width(ui, lbl_add_folder, Some(Icon::Plus), 30.0),
+                    ui_kit::measure_button_width(ui, lbl_add_cloud, Some(Icon::Plus), 30.0),
+                    ui_kit::measure_button_width(ui, lbl_rescan, Some(Icon::Refresh), 30.0),
+                ];
+                if self.selected_dir_idx.is_some() {
+                    top_btn_widths.push(ui_kit::measure_button_width(ui, lbl_delete, None, 30.0));
+                }
+                let folders_inline =
+                    section_header_inline_fits(folders_title_w, &top_btn_widths, 8.0, 16.0, avail_w);
+
+                if folders_inline {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(title_folders)
+                                .size(22.0)
+                                .strong()
+                                .color(theme.text_primary),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if ui_kit::button(
+                                ui,
+                                theme,
+                                lbl_add_folder,
+                                Some(Icon::Plus),
+                                ButtonVariant::Primary,
+                                30.0,
+                            )
+                            .clicked()
+                            {
+                                add_folder = true;
+                            }
+                            if ui_kit::button(
+                                ui,
+                                theme,
+                                lbl_add_cloud,
+                                Some(Icon::Plus),
+                                ButtonVariant::Secondary,
+                                30.0,
+                            )
+                            .clicked()
+                            {
+                                open_add_cloud = true;
+                            }
+                            if ui_kit::button(
+                                ui,
+                                theme,
+                                lbl_rescan,
+                                Some(Icon::Refresh),
+                                ButtonVariant::Secondary,
+                                30.0,
+                            )
+                            .clicked()
+                            {
+                                rescan = true;
+                            }
+                            if self.selected_dir_idx.is_some()
+                                && ui_kit::button(
+                                    ui,
+                                    theme,
+                                    lbl_delete,
+                                    None,
+                                    ButtonVariant::Destructive,
+                                    30.0,
+                                )
+                                .clicked()
+                            {
+                                delete_dir = true;
+                            }
+                        });
+                    });
+                    ui.add_space(2.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(sub_folders)
+                                .size(12.0)
+                                .color(theme.text_secondary),
+                        )
+                        .wrap(),
+                    );
+                } else {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(title_folders)
+                                .size(22.0)
+                                .strong()
+                                .color(theme.text_primary),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(2.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(sub_folders)
+                                .size(12.0)
+                                .color(theme.text_secondary),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                        if ui_kit::button(
+                            ui,
+                            theme,
+                            lbl_add_folder,
+                            Some(Icon::Plus),
+                            ButtonVariant::Primary,
+                            30.0,
+                        )
+                        .clicked()
+                        {
+                            add_folder = true;
+                        }
+                        if ui_kit::button(
+                            ui,
+                            theme,
+                            lbl_add_cloud,
+                            Some(Icon::Plus),
+                            ButtonVariant::Secondary,
+                            30.0,
+                        )
+                        .clicked()
+                        {
+                            open_add_cloud = true;
+                        }
+                        if ui_kit::button(
+                            ui,
+                            theme,
+                            lbl_rescan,
+                            Some(Icon::Refresh),
+                            ButtonVariant::Secondary,
+                            30.0,
+                        )
+                        .clicked()
+                        {
+                            rescan = true;
+                        }
+                        if self.selected_dir_idx.is_some()
+                            && ui_kit::button(
+                                ui,
+                                theme,
+                                lbl_delete,
+                                None,
+                                ButtonVariant::Destructive,
+                                30.0,
+                            )
+                            .clicked()
+                        {
+                            delete_dir = true;
+                        }
+                    });
+                }
+
+                ui.add_space(10.0);
+
+                egui::Frame::NONE
+                    .fill(theme.bg_elevated)
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        if self.config.directories.is_empty() {
+                            ui.add_space(16.0);
+                            ui.vertical_centered(|ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(empty_folders)
+                                            .size(13.0)
+                                            .color(theme.text_muted),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                            ui.add_space(16.0);
+                        } else {
+                            for (i, dir) in self.config.directories.iter().enumerate() {
+                                let selected = self.selected_dir_idx == Some(i);
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    Vec2::new(ui.available_width(), 38.0),
+                                    Sense::click(),
+                                );
+                                if selected {
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        CornerRadius::same(7),
+                                        theme.row_selected,
+                                    );
+                                } else if resp.hovered() {
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        CornerRadius::same(7),
+                                        theme.hover_fill,
+                                    );
+                                }
+                                ui_kit::paint_icon(
+                                    ui.painter(),
+                                    Pos2::new(rect.left() + 18.0, rect.center().y),
+                                    15.0,
+                                    Icon::Folder,
+                                    if selected {
+                                        theme.accent_text
+                                    } else {
+                                        theme.text_secondary
+                                    },
+                                );
+
+                                let badge_rect = if crate::cloud::is_cloud_mount_path(dir) {
+                                    let badge_font = FontId::proportional(10.5);
+                                    let badge_galley = ui.painter().layout_no_wrap(
+                                        badge_cloud_mount.to_string(),
+                                        badge_font.clone(),
+                                        theme.accent_text,
+                                    );
+                                    let badge_w = (badge_galley.size().x + 16.0)
+                                        .min((rect.width() * 0.45).max(56.0));
+                                    let br = Rect::from_min_size(
+                                        Pos2::new(rect.right() - badge_w - 10.0, rect.center().y - 10.0),
+                                        Vec2::new(badge_w, 20.0),
+                                    );
+                                    ui.painter().rect_filled(
+                                        br,
+                                        CornerRadius::same(5),
+                                        theme.row_selected,
+                                    );
+                                    ui.painter().with_clip_rect(br).text(
+                                        br.center(),
+                                        Align2::CENTER_CENTER,
+                                        badge_cloud_mount,
+                                        badge_font,
+                                        theme.accent_text,
+                                    );
+                                    Some(br)
+                                } else {
+                                    None
+                                };
+
+                                let path_str = dir.display().to_string();
+                                let text_left = rect.left() + 38.0;
+                                let text_right = badge_rect
+                                    .map(|r| r.left() - 10.0)
+                                    .unwrap_or(rect.right() - 12.0);
+                                let text_clip = Rect::from_min_max(
+                                    Pos2::new(text_left, rect.top()),
+                                    Pos2::new(text_right.max(text_left), rect.bottom()),
+                                );
+                                let truncated = paint_single_line_truncated(
+                                    ui.painter(),
+                                    text_clip,
+                                    text_left,
+                                    rect.center().y,
+                                    &path_str,
+                                    FontId::proportional(13.0),
+                                    theme.text_primary,
+                                );
+                                let clicked = resp.clicked();
+                                if truncated {
+                                    resp.on_hover_text(path_str);
+                                }
+                                if clicked {
+                                    self.selected_dir_idx = Some(i);
+                                    self.selected_cloud_idx = None;
+                                }
+                            }
+                        }
+                    });
+
+                // Cloud storage sources section
+                ui.add_space(18.0);
+                let cloud_title_w = ui
+                    .painter()
+                    .layout_no_wrap(
+                        title_cloud.to_string(),
+                        FontId::proportional(16.0),
+                        Color32::WHITE,
+                    )
+                    .size()
+                    .x
+                    + 12.0;
+                let mut cloud_btn_widths = vec![
+                    ui_kit::measure_button_width(ui, lbl_sync_export, None, 28.0),
+                    ui_kit::measure_button_width(ui, lbl_sync_import, None, 28.0),
+                ];
+                if self.selected_cloud_idx.is_some() {
+                    cloud_btn_widths.push(ui_kit::measure_button_width(ui, lbl_delete, None, 28.0));
+                }
+                let cloud_inline = section_header_inline_fits(
+                    cloud_title_w,
+                    &cloud_btn_widths,
+                    8.0,
+                    16.0,
+                    avail_w,
                 );
-                ui.label(
-                    egui::RichText::new(self.tr("folders_sub"))
-                        .size(12.0)
-                        .color(theme.text_secondary),
-                );
+
+                if cloud_inline {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(title_cloud)
+                                .size(16.0)
+                                .strong()
+                                .color(theme.text_primary),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if ui_kit::button(
+                                ui,
+                                theme,
+                                lbl_sync_export,
+                                None,
+                                ButtonVariant::Secondary,
+                                28.0,
+                            )
+                            .clicked()
+                            {
+                                export_sync = true;
+                            }
+                            if ui_kit::button(
+                                ui,
+                                theme,
+                                lbl_sync_import,
+                                None,
+                                ButtonVariant::Secondary,
+                                28.0,
+                            )
+                            .clicked()
+                            {
+                                import_sync = true;
+                            }
+                            if self.selected_cloud_idx.is_some()
+                                && ui_kit::button(
+                                    ui,
+                                    theme,
+                                    lbl_delete,
+                                    None,
+                                    ButtonVariant::Destructive,
+                                    28.0,
+                                )
+                                .clicked()
+                            {
+                                delete_cloud = true;
+                            }
+                        });
+                    });
+                    ui.add_space(2.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(sub_cloud)
+                                .size(11.5)
+                                .color(theme.text_secondary),
+                        )
+                        .wrap(),
+                    );
+                } else {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(title_cloud)
+                                .size(16.0)
+                                .strong()
+                                .color(theme.text_primary),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(2.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(sub_cloud)
+                                .size(11.5)
+                                .color(theme.text_secondary),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                        if ui_kit::button(
+                            ui,
+                            theme,
+                            lbl_sync_import,
+                            None,
+                            ButtonVariant::Secondary,
+                            28.0,
+                        )
+                        .clicked()
+                        {
+                            import_sync = true;
+                        }
+                        if ui_kit::button(
+                            ui,
+                            theme,
+                            lbl_sync_export,
+                            None,
+                            ButtonVariant::Secondary,
+                            28.0,
+                        )
+                        .clicked()
+                        {
+                            export_sync = true;
+                        }
+                        if self.selected_cloud_idx.is_some()
+                            && ui_kit::button(
+                                ui,
+                                theme,
+                                lbl_delete,
+                                None,
+                                ButtonVariant::Destructive,
+                                28.0,
+                            )
+                            .clicked()
+                        {
+                            delete_cloud = true;
+                        }
+                    });
+                }
+
+                ui.add_space(8.0);
+                egui::Frame::NONE
+                    .fill(theme.bg_elevated)
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        if self.config.cloud_sources.is_empty() {
+                            ui.add_space(12.0);
+                            ui.vertical_centered(|ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(empty_cloud)
+                                            .size(12.5)
+                                            .color(theme.text_muted),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                            ui.add_space(12.0);
+                        } else {
+                            for (i, src) in self.config.cloud_sources.iter().enumerate() {
+                                let selected = self.selected_cloud_idx == Some(i);
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    Vec2::new(ui.available_width(), 44.0),
+                                    Sense::click(),
+                                );
+                                if selected {
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        CornerRadius::same(7),
+                                        theme.row_selected,
+                                    );
+                                } else if resp.hovered() {
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        CornerRadius::same(7),
+                                        theme.hover_fill,
+                                    );
+                                }
+                                let kind_label = match src.kind {
+                                    CloudSourceKind::WebDav => "WebDAV",
+                                    CloudSourceKind::GoogleDrive => "Google Drive",
+                                };
+                                ui_kit::paint_icon(
+                                    ui.painter(),
+                                    Pos2::new(rect.left() + 18.0, rect.center().y),
+                                    15.0,
+                                    Icon::Folder,
+                                    if selected {
+                                        theme.accent_text
+                                    } else {
+                                        theme.accent
+                                    },
+                                );
+                                let text_left = rect.left() + 38.0;
+                                let text_right = (rect.right() - 12.0).max(text_left);
+                                let text_clip = Rect::from_min_max(
+                                    Pos2::new(text_left, rect.top()),
+                                    Pos2::new(text_right, rect.bottom()),
+                                );
+                                let name_line = format!("{} ({kind_label})", src.name);
+                                let loc_line = src.display_location();
+                                let name_trunc = paint_single_line_truncated(
+                                    ui.painter(),
+                                    text_clip,
+                                    text_left,
+                                    rect.top() + 14.0,
+                                    &name_line,
+                                    FontId::proportional(13.0),
+                                    theme.text_primary,
+                                );
+                                let loc_trunc = paint_single_line_truncated(
+                                    ui.painter(),
+                                    text_clip,
+                                    text_left,
+                                    rect.top() + 30.0,
+                                    &loc_line,
+                                    FontId::proportional(11.0),
+                                    theme.text_muted,
+                                );
+                                let clicked = resp.clicked();
+                                if name_trunc || loc_trunc {
+                                    resp.on_hover_text(format!("{name_line}\n{loc_line}"));
+                                }
+                                if clicked {
+                                    self.selected_cloud_idx = Some(i);
+                                    self.selected_dir_idx = None;
+                                }
+                            }
+                        }
+                    });
+                ui.add_space(16.0);
             });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                if ui_kit::button(ui, theme, self.tr("btn_add_folder2"), Some(Icon::Plus), ButtonVariant::Primary, 30.0)
-                    .clicked()
-                {
-                    self.add_directory();
-                }
-                if ui_kit::button(ui, theme, self.tr("cloud_btn_add"), Some(Icon::Plus), ButtonVariant::Secondary, 30.0)
-                    .clicked()
-                {
-                    self.cloud_draft_name.clear();
-                    self.cloud_draft_url.clear();
-                    self.cloud_draft_user.clear();
-                    self.cloud_draft_pass.clear();
-                    self.cloud_draft_client_id.clear();
-                    self.cloud_draft_client_secret.clear();
-                    self.cloud_draft_folder_id.clear();
-                    self.show_add_cloud_modal = true;
-                }
-                if ui_kit::button(ui, theme, self.tr("btn_rescan2"), Some(Icon::Refresh), ButtonVariant::Secondary, 30.0)
-                    .clicked()
-                {
+
+        self.paint_scroll_fades(ui, &dir_out, theme.bg_surface, 0.0, 0.0);
+
+        if add_folder {
+            self.add_directory();
+        }
+        if open_add_cloud {
+            self.cloud_draft_name.clear();
+            self.cloud_draft_url.clear();
+            self.cloud_draft_user.clear();
+            self.cloud_draft_pass.clear();
+            self.cloud_draft_client_id.clear();
+            self.cloud_draft_client_secret.clear();
+            self.cloud_draft_folder_id.clear();
+            self.show_add_cloud_modal = true;
+        }
+        if rescan {
+            self.start_rescan();
+        }
+        if delete_dir {
+            if let Some(idx) = self.selected_dir_idx {
+                if idx < self.config.directories.len() {
+                    self.config.directories.remove(idx);
+                    self.selected_dir_idx = None;
+                    self.config.save();
                     self.start_rescan();
                 }
-                if self.selected_dir_idx.is_some()
-                    && ui_kit::button(ui, theme, self.tr("btn_delete"), None, ButtonVariant::Destructive, 30.0).clicked()
-                {
-                    if let Some(idx) = self.selected_dir_idx {
-                        if idx < self.config.directories.len() {
-                            self.config.directories.remove(idx);
-                            self.selected_dir_idx = None;
-                            self.config.save();
-                            self.start_rescan();
-                        }
-                    }
+            }
+        }
+        if export_sync {
+            self.export_sync_data();
+        }
+        if import_sync {
+            self.import_sync_data();
+        }
+        if delete_cloud {
+            if let Some(idx) = self.selected_cloud_idx {
+                if idx < self.config.cloud_sources.len() {
+                    self.config.cloud_sources.remove(idx);
+                    self.selected_cloud_idx = None;
+                    self.config.save();
+                    crate::cloud::set_active_sources(&self.config.cloud_sources);
+                    self.start_rescan();
                 }
-            });
-        });
-
-        ui.add_space(10.0);
-
-        egui::Frame::NONE
-            .fill(theme.bg_elevated)
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(egui::Margin::same(8))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                if self.config.directories.is_empty() {
-                    ui.add_space(16.0);
-                    ui.vertical_centered(|ui| {
-                        ui.label(
-                            egui::RichText::new(self.tr("empty_folders"))
-                                .size(13.0)
-                                .color(theme.text_muted),
-                        );
-                    });
-                    ui.add_space(16.0);
-                } else {
-                    for (i, dir) in self.config.directories.iter().enumerate() {
-                        let selected = self.selected_dir_idx == Some(i);
-                        let (rect, resp) = ui.allocate_exact_size(
-                            Vec2::new(ui.available_width(), 38.0),
-                            Sense::click(),
-                        );
-                        if selected {
-                            ui.painter()
-                                .rect_filled(rect, CornerRadius::same(7), theme.row_selected);
-                        } else if resp.hovered() {
-                            ui.painter()
-                                .rect_filled(rect, CornerRadius::same(7), theme.hover_fill);
-                        }
-                        ui_kit::paint_icon(
-                            ui.painter(),
-                            Pos2::new(rect.left() + 18.0, rect.center().y),
-                            15.0,
-                            Icon::Folder,
-                            if selected { theme.accent_text } else { theme.text_secondary },
-                        );
-                        ui.painter().text(
-                            Pos2::new(rect.left() + 38.0, rect.center().y),
-                            Align2::LEFT_CENTER,
-                            dir.display().to_string(),
-                            FontId::proportional(13.0),
-                            theme.text_primary,
-                        );
-                        if crate::cloud::is_cloud_mount_path(dir) {
-                            let badge = self.tr("cloud_mount_badge");
-                            let badge_w = 88.0;
-                            let badge_rect = Rect::from_min_size(
-                                Pos2::new(rect.right() - badge_w - 10.0, rect.center().y - 10.0),
-                                Vec2::new(badge_w, 20.0),
-                            );
-                            ui.painter()
-                                .rect_filled(badge_rect, CornerRadius::same(5), theme.row_selected);
-                            ui.painter().text(
-                                badge_rect.center(),
-                                Align2::CENTER_CENTER,
-                                badge,
-                                FontId::proportional(10.5),
-                                theme.accent_text,
-                            );
-                        }
-                        if resp.clicked() {
-                            self.selected_dir_idx = Some(i);
-                            self.selected_cloud_idx = None;
-                        }
-                    }
-                }
-            });
-
-        // Cloud storage sources section
-        ui.add_space(18.0);
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.label(
-                    egui::RichText::new(self.tr("cloud_section_title"))
-                        .size(16.0)
-                        .strong()
-                        .color(theme.text_primary),
-                );
-                ui.label(
-                    egui::RichText::new(self.tr("cloud_section_sub"))
-                        .size(11.5)
-                        .color(theme.text_secondary),
-                );
-            });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                if ui_kit::button(ui, theme, self.tr("sync_btn_export"), None, ButtonVariant::Secondary, 28.0)
-                    .clicked()
-                {
-                    self.export_sync_data();
-                }
-                if ui_kit::button(ui, theme, self.tr("sync_btn_import"), None, ButtonVariant::Secondary, 28.0)
-                    .clicked()
-                {
-                    self.import_sync_data();
-                }
-                if self.selected_cloud_idx.is_some()
-                    && ui_kit::button(ui, theme, self.tr("btn_delete"), None, ButtonVariant::Destructive, 28.0)
-                        .clicked()
-                {
-                    if let Some(idx) = self.selected_cloud_idx {
-                        if idx < self.config.cloud_sources.len() {
-                            self.config.cloud_sources.remove(idx);
-                            self.selected_cloud_idx = None;
-                            self.config.save();
-                            crate::cloud::set_active_sources(&self.config.cloud_sources);
-                            self.start_rescan();
-                        }
-                    }
-                }
-            });
-        });
-        ui.add_space(8.0);
-        egui::Frame::NONE
-            .fill(theme.bg_elevated)
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(egui::Margin::same(8))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                if self.config.cloud_sources.is_empty() {
-                    ui.add_space(12.0);
-                    ui.vertical_centered(|ui| {
-                        ui.label(
-                            egui::RichText::new(self.tr("cloud_empty"))
-                                .size(12.5)
-                                .color(theme.text_muted),
-                        );
-                    });
-                    ui.add_space(12.0);
-                } else {
-                    for (i, src) in self.config.cloud_sources.iter().enumerate() {
-                        let selected = self.selected_cloud_idx == Some(i);
-                        let (rect, resp) = ui.allocate_exact_size(
-                            Vec2::new(ui.available_width(), 44.0),
-                            Sense::click(),
-                        );
-                        if selected {
-                            ui.painter()
-                                .rect_filled(rect, CornerRadius::same(7), theme.row_selected);
-                        } else if resp.hovered() {
-                            ui.painter()
-                                .rect_filled(rect, CornerRadius::same(7), theme.hover_fill);
-                        }
-                        let kind_label = match src.kind {
-                            CloudSourceKind::WebDav => "WebDAV",
-                            CloudSourceKind::GoogleDrive => "Google Drive",
-                        };
-                        ui_kit::paint_icon(
-                            ui.painter(),
-                            Pos2::new(rect.left() + 18.0, rect.center().y),
-                            15.0,
-                            Icon::Folder,
-                            if selected { theme.accent_text } else { theme.accent },
-                        );
-                        ui.painter().text(
-                            Pos2::new(rect.left() + 38.0, rect.top() + 14.0),
-                            Align2::LEFT_CENTER,
-                            format!("{} ({kind_label})", src.name),
-                            FontId::proportional(13.0),
-                            theme.text_primary,
-                        );
-                        ui.painter().text(
-                            Pos2::new(rect.left() + 38.0, rect.top() + 30.0),
-                            Align2::LEFT_CENTER,
-                            src.display_location(),
-                            FontId::proportional(11.0),
-                            theme.text_muted,
-                        );
-                        if resp.clicked() {
-                            self.selected_cloud_idx = Some(i);
-                            self.selected_dir_idx = None;
-                        }
-                    }
-                }
-            });
+            }
+        }
     }
 
     fn draw_metadata_view(&mut self, ui: &mut Ui) {
@@ -5532,9 +6414,13 @@ impl MusicPlayerApp {
         let res = save_track_metadata(path, &self.meta_draft, self.lang());
         let mut final_path = path.to_path_buf();
         match res {
-            Ok(updated) => {
+            Ok(mut updated) => {
                 let lang = self.lang();
                 if track_idx < self.tracks.len() {
+                    let prev_added = self.tracks[track_idx].effective_added_secs();
+                    if prev_added > 0 {
+                        updated.added_secs = prev_added;
+                    }
                     self.tracks[track_idx] = updated.clone();
                     // Canonical file name from the edited tags; renames audio + sidecar lyrics.
                     match rename_track_files(path, &updated, lang) {
@@ -5732,21 +6618,47 @@ impl MusicPlayerApp {
         }
     }
 
-    /// Upcoming-tracks list: current track on top, then the rest of the
-    /// filtered list in order. Click a row to play it.
+    /// Upcoming-tracks list: current track on top, then the exact playback
+    /// order (the fixed shuffle queue when shuffle is enabled, otherwise the
+    /// filtered list order). Click a row to play it.
     fn draw_queue_view(&mut self, ui: &mut Ui) {
         let theme = self.theme;
         let current = self.playing_track_idx;
 
-        let upcoming: Vec<usize> = match current {
-            Some(cur) => {
-                let pos = self.filtered_indices.iter().position(|&i| i == cur);
-                match pos {
-                    Some(p) => self.filtered_indices[p + 1..].to_vec(),
-                    None => self.filtered_indices.clone(),
+        if self.config.shuffle {
+            self.ensure_shuffle_queue();
+        }
+
+        let upcoming: Vec<(usize, usize)> = if self.config.shuffle {
+            let path_map: HashMap<String, usize> = self
+                .tracks
+                .iter()
+                .enumerate()
+                .map(|(i, t)| (path_dedup_key(&t.path), i))
+                .collect();
+            let start = self.shuffle_queue.upcoming_start_pos();
+            self.shuffle_queue
+                .upcoming_paths()
+                .iter()
+                .enumerate()
+                .filter_map(|(offset, p)| {
+                    path_map
+                        .get(&path_dedup_key(p))
+                        .map(|&idx| (start + offset, idx))
+                })
+                .collect()
+        } else {
+            let slice = match current {
+                Some(cur) => {
+                    let pos = self.filtered_indices.iter().position(|&i| i == cur);
+                    match pos {
+                        Some(p) => &self.filtered_indices[p + 1..],
+                        None => &self.filtered_indices[..],
+                    }
                 }
-            }
-            None => self.filtered_indices.clone(),
+                None => &self.filtered_indices[..],
+            };
+            slice.iter().map(|&idx| (0, idx)).collect()
         };
 
         if let Some(cur) = current.and_then(|i| self.tracks.get(i)) {
@@ -5793,43 +6705,92 @@ impl MusicPlayerApp {
             return;
         }
 
+        let mut clicked_row: Option<(usize, usize)> = None;
+        let row_h = 24.0;
         let queue_out = ScrollArea::vertical()
             .id_salt("queue_scroll")
-            .show(ui, |ui| {
-                for (n, idx) in upcoming.iter().enumerate() {
-                    let Some(tr) = self.tracks.get(*idx) else { continue };
-                    let resp = ui
-                        .horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(format!("{}", n + 1))
-                                    .size(11.0)
-                                    .color(theme.text_muted),
-                            );
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(&tr.title)
-                                        .size(12.5)
-                                        .color(theme.text_primary),
+            .auto_shrink([false, false])
+            .show_rows(ui, row_h, upcoming.len(), |ui, row_range| {
+                for n in row_range {
+                    let (queue_pos, track_idx) = upcoming[n];
+                    let Some(tr) = self.tracks.get(track_idx) else {
+                        continue;
+                    };
+                    let (rect, resp) =
+                        ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::click());
+                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if ui.is_rect_visible(rect) {
+                        if resp.hovered() {
+                            ui.painter()
+                                .rect_filled(rect, CornerRadius::same(5), theme.hover_fill);
+                        }
+                        let num_txt = format!("{}", n + 1);
+                        let num_w = 28.0_f32.max(
+                            ui.painter()
+                                .layout_no_wrap(
+                                    num_txt.clone(),
+                                    FontId::proportional(11.0),
+                                    theme.text_muted,
                                 )
-                                .truncate(),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(
-                                    egui::RichText::new(format_duration(tr.duration_secs))
-                                        .size(11.0)
-                                        .color(theme.text_muted),
-                                );
-                            });
-                        })
-                        .response
-                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                .size()
+                                .x
+                                + 6.0,
+                        );
+                        ui.painter().text(
+                            Pos2::new(rect.left() + 4.0, rect.center().y),
+                            Align2::LEFT_CENTER,
+                            num_txt,
+                            FontId::proportional(11.0),
+                            theme.text_muted,
+                        );
+                        let dur_txt = format_duration(tr.duration_secs);
+                        let dur_w = ui
+                            .painter()
+                            .layout_no_wrap(
+                                dur_txt.clone(),
+                                FontId::proportional(11.0),
+                                theme.text_muted,
+                            )
+                            .size()
+                            .x;
+                        ui.painter().text(
+                            Pos2::new(rect.right() - 4.0, rect.center().y),
+                            Align2::RIGHT_CENTER,
+                            dur_txt,
+                            FontId::proportional(11.0),
+                            theme.text_muted,
+                        );
+                        let title_left = rect.left() + 4.0 + num_w;
+                        let title_right = (rect.right() - dur_w - 12.0).max(title_left);
+                        let title_clip = Rect::from_min_max(
+                            Pos2::new(title_left, rect.top()),
+                            Pos2::new(title_right, rect.bottom()),
+                        );
+                        paint_single_line_truncated(
+                            ui.painter(),
+                            title_clip,
+                            title_left,
+                            rect.center().y,
+                            &tr.title,
+                            FontId::proportional(12.5),
+                            theme.text_primary,
+                        );
+                    }
                     if resp.clicked() {
-                        self.play_track_index(*idx);
+                        clicked_row = Some((queue_pos, track_idx));
                     }
                 }
             });
         // Right panel surface is bg_lyrics.
         self.paint_scroll_fades(ui, &queue_out, theme.bg_lyrics, 0.0, 0.0);
+
+        if let Some((queue_pos, track_idx)) = clicked_row {
+            if self.config.shuffle {
+                self.play_from_shuffle_queue(queue_pos);
+            } else {
+                self.play_track_index(track_idx);
+            }
+        }
     }
 
     fn panel_tab(ui: &mut Ui, theme: Theme, label: &str, selected: bool) -> bool {
@@ -6939,6 +7900,7 @@ impl MusicPlayerApp {
             self.now_playing_expanded = false;
             self.rebuild_filter();
         } else if let Some((name, album_artist)) = open_album {
+            self.album_detail_from_recent = false;
             self.active_view = ActiveView::AlbumDetail(name, album_artist);
             self.now_playing_expanded = false;
             self.rebuild_filter();
@@ -7199,6 +8161,7 @@ impl MusicPlayerApp {
             self.now_playing_expanded = false;
             self.rebuild_filter();
         } else if let Some((name, album_artist)) = open_album {
+            self.album_detail_from_recent = false;
             self.active_view = ActiveView::AlbumDetail(name, album_artist);
             self.now_playing_expanded = false;
             self.rebuild_filter();
@@ -7298,6 +8261,15 @@ impl MusicPlayerApp {
         .clicked()
         {
             self.config.shuffle = !self.config.shuffle;
+            if self.config.shuffle {
+                let anchor = self
+                    .playing_track_idx
+                    .and_then(|i| self.tracks.get(i))
+                    .map(|t| t.path.clone());
+                self.build_shuffle_queue_from_filtered(anchor.as_deref(), None);
+            } else {
+                self.shuffle_queue.clear();
+            }
             self.config.save();
             crate::cloud::set_active_sources(&self.config.cloud_sources);
         }
@@ -7815,7 +8787,9 @@ impl MusicPlayerApp {
         let play_icon = if is_playing { Icon::Pause } else { Icon::Play };
         if ui_kit::icon_button(&mut ctrl_ui, theme, play_icon, is_playing, 36.0, 17.0).clicked() {
             if self.playing_track_idx.is_none() {
-                if let Some(&first) = self.filtered_indices.first() {
+                if self.config.shuffle {
+                    self.start_shuffled_playback();
+                } else if let Some(&first) = self.filtered_indices.first() {
                     self.play_track_index(first);
                 }
             } else {
@@ -7977,8 +8951,8 @@ impl MusicPlayerApp {
                 color: Color32::from_black_alpha(140),
             });
         let screen = ctx.screen_rect();
-        let modal_w = (screen.width() - 24.0).clamp(300.0, 700.0);
-        let modal_h = (screen.height() - 40.0).clamp(320.0, 500.0);
+        let modal_w = (screen.width() - 24.0).max(300.0).min(700.0);
+        let modal_h = (screen.height() - 40.0).max(320.0).min(500.0);
         egui::Window::new("settings_modal")
             .title_bar(false)
             .collapsible(false)
@@ -8654,8 +9628,8 @@ impl MusicPlayerApp {
             });
         let mut apply_dsp = false;
         let screen = ctx.screen_rect();
-        let eq_w = (screen.width() - 24.0).clamp(300.0, 800.0);
-        let eq_h = (screen.height() - 40.0).clamp(340.0, 620.0);
+        let eq_w = (screen.width() - 24.0).max(300.0).min(800.0);
+        let eq_h = (screen.height() - 40.0).max(340.0).min(620.0);
         egui::Window::new("eq_window")
             .title_bar(false)
             .collapsible(false)
@@ -9041,7 +10015,7 @@ impl MusicPlayerApp {
             return;
         }
         let theme = self.theme;
-        let max_w = (ctx.screen_rect().width() - 36.0).clamp(260.0, 380.0);
+        let max_w = (ctx.screen_rect().width() - 36.0).max(260.0).min(380.0);
         egui::Window::new(self.tr("cloud_modal_title"))
             .collapsible(false)
             .resizable(false)
@@ -9205,7 +10179,7 @@ impl MusicPlayerApp {
         }
         let theme = self.theme;
         let pl_name_hint = self.tr("pl_name_hint");
-        let max_w = (ctx.screen_rect().width() - 36.0).clamp(260.0, 320.0);
+        let max_w = (ctx.screen_rect().width() - 36.0).max(260.0).min(320.0);
         egui::Window::new(self.tr("modal_new_pl"))
             .collapsible(false)
             .resizable(false)
@@ -9285,7 +10259,7 @@ impl MusicPlayerApp {
         let theme = self.theme;
         let name = pl.name.clone();
         let msg = self.tr("pl_dup_confirm").replace("{name}", &name);
-        let max_w = (ctx.screen_rect().width() - 36.0).clamp(260.0, 340.0);
+        let max_w = (ctx.screen_rect().width() - 36.0).max(260.0).min(340.0);
         egui::Window::new(self.tr("modal_dup_pl"))
             .collapsible(false)
             .resizable(false)
@@ -9423,7 +10397,7 @@ impl MusicPlayerApp {
             return;
         }
         let theme = self.theme;
-        let max_w = (ctx.screen_rect().width() - 36.0).clamp(260.0, 380.0);
+        let max_w = (ctx.screen_rect().width() - 36.0).max(260.0).min(380.0);
         egui::Window::new(self.tr("help_title"))
             .collapsible(false)
             .resizable(false)
@@ -9812,6 +10786,59 @@ fn lyrics_header_tier(tiers: [&[f32]; 3], sp: f32, right_w: f32, avail: f32) -> 
     2
 }
 
+/// Returns `true` when a section title and its right-aligned buttons fit on one
+/// row with at least `min_gap` px between them.
+fn section_header_inline_fits(
+    title_w: f32,
+    button_widths: &[f32],
+    btn_gap: f32,
+    min_gap: f32,
+    avail_w: f32,
+) -> bool {
+    if button_widths.is_empty() {
+        return true;
+    }
+    let buttons_w = button_widths.iter().sum::<f32>()
+        + btn_gap * (button_widths.len().saturating_sub(1) as f32);
+    title_w + min_gap + buttons_w <= avail_w
+}
+
+/// Paints a single line clipped to `clip_rect` with an ellipsis when it exceeds
+/// the available width. Returns `true` if the text was truncated.
+fn paint_single_line_truncated(
+    painter: &egui::Painter,
+    clip_rect: Rect,
+    left_x: f32,
+    center_y: f32,
+    text: &str,
+    font: FontId,
+    color: Color32,
+) -> bool {
+    let max_w = (clip_rect.right() - left_x).max(0.0);
+    if max_w <= 1.0 {
+        return !text.is_empty();
+    }
+    let full_w = painter
+        .layout_no_wrap(text.to_string(), font.clone(), color)
+        .size()
+        .x;
+    let mut job = egui::text::LayoutJob::single_section(
+        text.to_string(),
+        egui::TextFormat::simple(font, color),
+    );
+    job.wrap.max_width = max_w;
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    let galley = painter.layout_job(job);
+    painter.with_clip_rect(clip_rect).galley(
+        Pos2::new(left_x, center_y - galley.size().y * 0.5),
+        galley,
+        color,
+    );
+    full_w > max_w
+}
+
 fn settings_section_label(ui: &mut Ui, theme: Theme, text: &str) {
     ui.add_space(4.0);
     ui.label(
@@ -10022,6 +11049,21 @@ mod tests {
     }
 
     #[test]
+    fn recent_added_ranges_respect_age_and_unknown_dates() {
+        let now = 1_000_000_000u64;
+        let day = 86_400u64;
+        assert!(AddedWithin::Day.includes(now - day, now));
+        assert!(!AddedWithin::Day.includes(now - day - 1, now));
+        assert!(AddedWithin::Week.includes(now - 7 * day, now));
+        assert!(!AddedWithin::Week.includes(now - 7 * day - 1, now));
+        assert!(AddedWithin::Month.includes(now - 30 * day, now));
+        assert!(!AddedWithin::Year.includes(now - 366 * day, now));
+        assert!(AddedWithin::Year.includes(now, now));
+        assert!(!AddedWithin::Day.includes(0, now));
+        assert!(AddedWithin::All.includes(0, now));
+    }
+
+    #[test]
     fn layout_mode_adapts_to_viewport_width() {
         assert_eq!(layout_mode_for_width(375.0), LayoutMode::Mobile);
         assert_eq!(layout_mode_for_width(639.0), LayoutMode::Mobile);
@@ -10110,5 +11152,134 @@ mod tests {
         // An empty tier only needs room for the right group.
         let empty_tiers: [&[f32]; 3] = [&[], &[24.0], &[24.0]];
         assert_eq!(lyrics_header_tier(empty_tiers, sp, right, 190.0), 0);
+    }
+
+    #[test]
+    fn section_header_inline_fits_respects_available_width() {
+        // Title 100 + min_gap 16 + buttons (100 + 110 + 90) + gaps (2 * 8) = 432
+        let three_buttons = [100.0f32, 110.0, 90.0];
+        assert!(section_header_inline_fits(100.0, &three_buttons, 8.0, 16.0, 620.0));
+        assert!(section_header_inline_fits(100.0, &three_buttons, 8.0, 16.0, 432.0));
+        assert!(!section_header_inline_fits(100.0, &three_buttons, 8.0, 16.0, 431.9));
+
+        // Adding a 4th Delete button increases needed width to 432 + 8 + 60 = 500
+        let four_buttons = [100.0f32, 110.0, 90.0, 60.0];
+        assert!(!section_header_inline_fits(100.0, &four_buttons, 8.0, 16.0, 480.0));
+        assert!(section_header_inline_fits(100.0, &four_buttons, 8.0, 16.0, 500.0));
+
+        // No buttons always fit inline.
+        assert!(section_header_inline_fits(100.0, &[], 8.0, 16.0, 50.0));
+    }
+
+    #[test]
+    fn shuffle_queue_plays_each_track_once_without_repeats() {
+        let mut paths: Vec<PathBuf> = (0..50).map(|i| PathBuf::from(format!("t{i}.mp3"))).collect();
+        paths.push(PathBuf::from("t0.mp3")); // duplicate should be deduplicated
+        let lookup: HashMap<PathBuf, usize> = paths
+            .iter()
+            .take(50)
+            .enumerate()
+            .map(|(i, p)| (p.clone(), i))
+            .collect();
+        let resolve = |p: &Path| lookup.get(p).copied();
+
+        let mut q = ShuffleQueue::default();
+        q.build(paths, None, None);
+        assert_eq!(q.order.len(), 50);
+
+        let mut played = Vec::new();
+        let (first_pos, first_idx) = q.first_candidate(resolve).unwrap();
+        q.set_cursor(first_pos);
+        played.push(first_idx);
+
+        while let Some((next_pos, next_idx)) = q.next_candidate(resolve) {
+            assert_eq!(q.upcoming_paths().first().map(|p| resolve(p).unwrap()), Some(next_idx));
+            q.set_cursor(next_pos);
+            played.push(next_idx);
+        }
+
+        assert_eq!(played.len(), 50);
+        let unique: HashSet<usize> = played.into_iter().collect();
+        assert_eq!(unique.len(), 50);
+        assert!(q.upcoming_paths().is_empty());
+    }
+
+    #[test]
+    fn shuffle_queue_anchors_current_track_at_front() {
+        let paths: Vec<PathBuf> = (0..20).map(|i| PathBuf::from(format!("s{i}.flac"))).collect();
+        let anchor = paths[7].clone();
+
+        let mut q = ShuffleQueue::default();
+        q.build(paths, Some(&anchor), None);
+
+        assert_eq!(q.order.len(), 20);
+        assert_eq!(q.order[0], anchor);
+        assert_eq!(q.cursor, Some(0));
+        assert_eq!(q.upcoming_paths().len(), 19);
+        assert!(!q.upcoming_paths().contains(&anchor));
+        let unique: HashSet<&PathBuf> = q.order.iter().collect();
+        assert_eq!(unique.len(), 20);
+    }
+
+    #[test]
+    fn shuffle_queue_navigates_prev_and_next_consistently() {
+        let paths = vec![
+            PathBuf::from("a.mp3"),
+            PathBuf::from("b.mp3"),
+            PathBuf::from("c.mp3"),
+            PathBuf::from("d.mp3"),
+        ];
+        let lookup: HashMap<PathBuf, usize> = paths
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.clone(), i))
+            .collect();
+        let resolve = |p: &Path| lookup.get(p).copied();
+
+        let mut q = ShuffleQueue::default();
+        q.build(paths, None, None);
+        q.set_cursor(0);
+        assert!(q.prev_candidate(resolve).is_none());
+
+        let (p1, i1) = q.next_candidate(resolve).unwrap();
+        assert_eq!(p1, 1);
+        q.set_cursor(p1);
+        let (p2, i2) = q.next_candidate(resolve).unwrap();
+        assert_eq!(p2, 2);
+        q.set_cursor(p2);
+
+        let (back_p, back_i) = q.prev_candidate(resolve).unwrap();
+        assert_eq!((back_p, back_i), (1, i1));
+        q.set_cursor(back_p);
+        assert_eq!(q.next_candidate(resolve), Some((2, i2)));
+        assert_eq!(q.upcoming_paths()[0], q.order[2]);
+    }
+
+    #[test]
+    fn shuffle_queue_skips_missing_tracks_and_avoids_back_to_back_repeat() {
+        let paths = vec![
+            PathBuf::from("a.mp3"),
+            PathBuf::from("deleted.mp3"),
+            PathBuf::from("c.mp3"),
+        ];
+        let mut q = ShuffleQueue::default();
+        q.order = paths;
+        q.cursor = Some(0);
+        let resolve = |p: &Path| match p.to_str() {
+            Some("a.mp3") => Some(0),
+            Some("c.mp3") => Some(2),
+            _ => None,
+        };
+        assert_eq!(q.next_candidate(resolve), Some((2, 2)));
+
+        let last = PathBuf::from("a.mp3");
+        for _ in 0..20 {
+            q.build(
+                vec![PathBuf::from("a.mp3"), PathBuf::from("b.mp3")],
+                None,
+                Some(&last),
+            );
+            assert_eq!(q.order[0], PathBuf::from("b.mp3"));
+        }
     }
 }

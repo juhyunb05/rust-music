@@ -192,7 +192,7 @@ impl SubtitleTrack {
         if self.is_synced {
             return self.active_line_index(position_secs, user_offset_ms);
         }
-        if duration_secs <= 1.0 {
+        if !duration_secs.is_finite() || duration_secs <= 1.0 {
             return Some(0);
         }
         let non_empty: Vec<usize> = self

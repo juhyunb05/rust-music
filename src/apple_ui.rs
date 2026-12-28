@@ -193,6 +193,7 @@ pub enum Icon {
     Check,
     Trash,
     Home,
+    Clock,
     LeftPanel,
     RightPanel,
 }
@@ -234,6 +235,7 @@ impl Icon {
             Icon::Check => L::Check,
             Icon::Trash => L::Trash,
             Icon::Home => L::House,
+            Icon::Clock => L::Clock,
             Icon::LeftPanel => L::PanelLeft,
             Icon::RightPanel => L::PanelRight,
         }
@@ -1525,7 +1527,7 @@ mod tests {
             Icon::Pause, Icon::Next, Icon::Volume, Icon::VolumeMuted,
             Icon::Moon, Icon::Sliders, Icon::Settings, Icon::Help, Icon::Heart, Icon::HeartFilled, Icon::Album,
             Icon::Artist, Icon::Playlist, Icon::Edit, Icon::SyncTap, Icon::ChevronLeft,
-            Icon::ChevronUp, Icon::ChevronDown, Icon::Check, Icon::Trash, Icon::Home,
+            Icon::ChevronUp, Icon::ChevronDown, Icon::Check, Icon::Trash, Icon::Home, Icon::Clock,
             Icon::LeftPanel, Icon::RightPanel,
         ];
         for icon in all {

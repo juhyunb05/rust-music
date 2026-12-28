@@ -24,6 +24,9 @@ pub struct Track {
     pub file_size_bytes: u64,
     #[serde(default)]
     pub modified_secs: u64,
+    /// Unix time when the track first entered the library (0 for old caches).
+    #[serde(default)]
+    pub added_secs: u64,
 
     // Standard metadata
     pub title: String,
@@ -101,6 +104,15 @@ impl Track {
 
     pub fn display_duration(&self) -> String {
         format_duration(self.duration_secs)
+    }
+
+    /// Date added to the library; older cache entries fall back to file mtime.
+    pub fn effective_added_secs(&self) -> u64 {
+        if self.added_secs > 0 {
+            self.added_secs
+        } else {
+            self.modified_secs
+        }
     }
 
     /// Canonical file stem from tags: "{album_artist} - {artist} - {album}_{nn} - {title}".
@@ -291,6 +303,7 @@ impl Track {
             format,
             file_size_bytes,
             modified_secs,
+            added_secs: now_unix_secs(),
             title,
             artist,
             album,
@@ -426,6 +439,13 @@ impl Track {
     }
 }
 
+pub fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 fn file_stat(path: &Path) -> (u64, u64) {
     if let Ok(meta) = std::fs::metadata(path) {
         let size = meta.len();
@@ -557,6 +577,9 @@ pub fn load_library_cache_streaming(tx: Sender<Vec<Track>>) {
         fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
             let mut batch = Vec::with_capacity(seq.size_hint().unwrap_or(1024));
             while let Some(mut t) = seq.next_element::<Track>()? {
+                if t.added_secs == 0 {
+                    t.added_secs = t.modified_secs;
+                }
                 // search_blob is not cached; rebuild it from the parsed fields.
                 t.rebuild_search_blob();
                 batch.push(t);
@@ -737,7 +760,14 @@ pub fn scan_directories_async(
                 let (sz, _) = file_stat(&p);
                 let fname = crate::cloud_sync::track_filename(&p);
                 if let Some(st) = crate::cloud_sync::find_in_index(&sync_index_map, &fname, sz) {
-                    cached_hits.push(st.clone().into_track(p));
+                    let mut track = st.clone().into_track(p.clone());
+                    if let Some(prev) = cache_map.get(&p) {
+                        let prev_added = prev.effective_added_secs();
+                        if prev_added > 0 {
+                            track.added_secs = prev_added;
+                        }
+                    }
+                    cached_hits.push(track);
                     continue;
                 }
             }
@@ -790,7 +820,14 @@ pub fn scan_directories_async(
                     &entry.filename,
                     entry.file_size,
                 ) {
-                    cached_hits.push(st.clone().into_track(entry.virtual_path));
+                    let mut track = st.clone().into_track(entry.virtual_path.clone());
+                    if let Some(prev) = cache_map.get(&entry.virtual_path) {
+                        let prev_added = prev.effective_added_secs();
+                        if prev_added > 0 {
+                            track.added_secs = prev_added;
+                        }
+                    }
+                    cached_hits.push(track);
                     index_hits += 1;
                     continue;
                 }
@@ -825,6 +862,7 @@ pub fn scan_directories_async(
                     let q = Arc::clone(&queue);
                     let sc = Arc::clone(&scanned);
                     let tx_w = tx.clone();
+                    let cache_ref = &cache_map;
                     s.spawn(move || {
                         let mut local_batch: Vec<Track> = Vec::with_capacity(32);
                         loop {
@@ -835,11 +873,17 @@ pub fn scan_directories_async(
                             let Some(path) = next_path else {
                                 break;
                             };
-                            let track = if crate::cloud::is_deferred_local_file(&path) {
+                            let mut track = if crate::cloud::is_deferred_local_file(&path) {
                                 crate::cloud::build_cloud_mount_stub_track(&path)
                             } else {
                                 Track::from_path(&path)
                             };
+                            if let Some(prev) = cache_ref.get(&path) {
+                                let prev_added = prev.effective_added_secs();
+                                if prev_added > 0 {
+                                    track.added_secs = prev_added;
+                                }
+                            }
                             local_batch.push(track);
                             let done = sc.fetch_add(1, Ordering::Relaxed) + 1;
 
@@ -875,7 +919,16 @@ pub fn scan_directories_async(
         if !cloud_to_parse.is_empty() {
             let stubs: Vec<Track> = cloud_to_parse
                 .iter()
-                .map(|(src, entry)| crate::cloud::build_cloud_entry_stub(src, entry))
+                .map(|(src, entry)| {
+                    let mut track = crate::cloud::build_cloud_entry_stub(src, entry);
+                    if let Some(prev) = cache_map.get(&entry.virtual_path) {
+                        let prev_added = prev.effective_added_secs();
+                        if prev_added > 0 {
+                            track.added_secs = prev_added;
+                        }
+                    }
+                    track
+                })
                 .collect();
             let _ = tx.send(ScanMessage::CloudStubs { tracks: stubs });
         }
@@ -888,6 +941,7 @@ pub fn scan_directories_async(
                     let q = Arc::clone(&queue);
                     let sc = Arc::clone(&scanned);
                     let tx_w = tx.clone();
+                    let cache_ref = &cache_map;
                     s.spawn(move || {
                         let mut batch: Vec<Track> = Vec::with_capacity(8);
                         loop {
@@ -898,7 +952,13 @@ pub fn scan_directories_async(
                             let Some((src, entry)) = next else {
                                 break;
                             };
-                            let track = crate::cloud::parse_cloud_track_metadata(&src, &entry);
+                            let mut track = crate::cloud::parse_cloud_track_metadata(&src, &entry);
+                            if let Some(prev) = cache_ref.get(&entry.virtual_path) {
+                                let prev_added = prev.effective_added_secs();
+                                if prev_added > 0 {
+                                    track.added_secs = prev_added;
+                                }
+                            }
                             batch.push(track);
                             let done = sc.fetch_add(1, Ordering::Relaxed) + 1;
                             if batch.len() >= 5 {
@@ -955,6 +1015,23 @@ fn art_cache_file(path: &Path, size: u32) -> PathBuf {
 /// `target_size == 0` returns the original resolution (for the expanded view).
 /// Results are cached on disk so repeat loads skip re-parsing the audio file.
 pub fn load_album_art_rgba(path: &Path, target_size: u32) -> Option<(usize, usize, Vec<u8>)> {
+    load_album_art_rgba_inner(path, target_size, false)
+}
+
+/// Like [`load_album_art_rgba`], but allows reading deferred OS cloud mount files
+/// (used for the currently playing track, which playback has already opened).
+pub fn load_playing_album_art_rgba(
+    path: &Path,
+    target_size: u32,
+) -> Option<(usize, usize, Vec<u8>)> {
+    load_album_art_rgba_inner(path, target_size, true)
+}
+
+fn load_album_art_rgba_inner(
+    path: &Path,
+    target_size: u32,
+    allow_deferred: bool,
+) -> Option<(usize, usize, Vec<u8>)> {
     let cache_file = art_cache_file(path, target_size);
     if let Ok(bytes) = std::fs::read(&cache_file) {
         if let Ok(img) = image::load_from_memory(&bytes) {
@@ -964,39 +1041,85 @@ pub fn load_album_art_rgba(path: &Path, target_size: u32) -> Option<(usize, usiz
         }
     }
 
-    let mut raw_bytes: Option<Vec<u8>> = None;
+    let mut decoded: Option<image::DynamicImage> = None;
 
     if crate::cloud::is_cloud_path(path) {
         let temp = crate::cloud::temp_file_for(path);
         if temp.exists() {
-            return load_album_art_rgba(&temp, target_size);
+            return load_album_art_rgba_inner(&temp, target_size, true);
         }
-        raw_bytes = crate::cloud::fetch_cloud_cover_art_bytes(path);
+        if let Some(bytes) = crate::cloud::fetch_cloud_cover_art_bytes(path) {
+            decoded = image::load_from_memory(&bytes).ok();
+        }
     } else {
         // Never trigger an OS cloud download just to render an uncached thumbnail.
-        if crate::cloud::is_deferred_local_file(path) {
+        if !allow_deferred && crate::cloud::is_deferred_local_file(path) {
             return None;
         }
 
-        // 1. Try embedded cover art from audio file tags
+        // 1. Try embedded cover art from audio file tags (CoverFront first, then all others)
         let parse_opts = ParseOptions::new()
             .read_cover_art(true)
             .parsing_mode(ParsingMode::Relaxed);
         if let Ok(probe) = Probe::open(path) {
             if let Ok(tagged) = probe.options(parse_opts).read() {
-                if let Some(pic) = tagged
-                    .primary_tag()
-                    .and_then(|t| t.pictures().first())
-                    .or_else(|| tagged.tags().iter().find_map(|t| t.pictures().first()))
-                {
-                    raw_bytes = Some(pic.data().to_vec());
+                let primary = tagged.primary_tag();
+                let mut front_pics = Vec::new();
+                let mut other_pics = Vec::new();
+                if let Some(pt) = primary {
+                    for pic in pt.pictures() {
+                        if pic.data().is_empty() {
+                            continue;
+                        }
+                        if pic.pic_type() == lofty::picture::PictureType::CoverFront {
+                            front_pics.push(pic.data());
+                        } else {
+                            other_pics.push(pic.data());
+                        }
+                    }
+                }
+                for tag in tagged.tags() {
+                    if primary.is_some_and(|p| std::ptr::eq(p, tag)) {
+                        continue;
+                    }
+                    for pic in tag.pictures() {
+                        if pic.data().is_empty() {
+                            continue;
+                        }
+                        if pic.pic_type() == lofty::picture::PictureType::CoverFront {
+                            front_pics.push(pic.data());
+                        } else {
+                            other_pics.push(pic.data());
+                        }
+                    }
+                }
+                for data in front_pics.into_iter().chain(other_pics) {
+                    if let Ok(img) = image::load_from_memory(data) {
+                        decoded = Some(img);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 2. Fallback: direct FLAC PICTURE metadata block parser for files lofty skipped/failed on
+        if decoded.is_none()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("flac"))
+        {
+            for data in crate::cloud::extract_flac_pictures_from_file(path) {
+                if let Ok(img) = image::load_from_memory(&data) {
+                    decoded = Some(img);
+                    break;
                 }
             }
         }
     }
 
-    // 2. Fallback: look for cover image file in the same directory
-    if raw_bytes.is_none() {
+    // 3. Fallback: look for cover image file in the same directory
+    if decoded.is_none() {
         if let Some(dir) = path.parent() {
             let names = [
                 "cover.jpg",
@@ -1012,18 +1135,21 @@ pub fn load_album_art_rgba(path: &Path, target_size: u32) -> Option<(usize, usiz
             ];
             for name in names {
                 let candidate = dir.join(name);
-                if candidate.is_file() {
+                if candidate.is_file()
+                    && (allow_deferred || !crate::cloud::is_deferred_local_file(&candidate))
+                {
                     if let Ok(bytes) = std::fs::read(&candidate) {
-                        raw_bytes = Some(bytes);
-                        break;
+                        if let Ok(img) = image::load_from_memory(&bytes) {
+                            decoded = Some(img);
+                            break;
+                        }
                     }
                 }
             }
         }
     }
 
-    let bytes = raw_bytes?;
-    let img = image::load_from_memory(&bytes).ok()?;
+    let img = decoded?;
     let thumb = if target_size == 0 {
         // Original resolution. Cap pathological huge images so one cover
         // can't blow up GPU memory; real covers are far below this.
@@ -1036,7 +1162,15 @@ pub fn load_album_art_rgba(path: &Path, target_size: u32) -> Option<(usize, usiz
         let size = target_size.max(64);
         img.resize_to_fill(size, size, image::imageops::FilterType::Triangle)
     };
-    let _ = thumb.save(&cache_file);
+    let save_res = if target_size == 0 {
+        thumb.save(&cache_file)
+    } else {
+        // JPEG does not support alpha channels (e.g. RGBA PNG covers).
+        thumb.to_rgb8().save(&cache_file)
+    };
+    if save_res.is_err() {
+        let _ = std::fs::remove_file(&cache_file);
+    }
     let rgba = thumb.to_rgba8();
     let (w, h) = rgba.dimensions();
     Some((w as usize, h as usize, rgba.into_raw()))
@@ -1276,6 +1410,7 @@ mod tests {
             format: "FLAC".to_string(),
             file_size_bytes: 30_000_000,
             modified_secs: 1700000000,
+            added_secs: 1700000001,
             title: "라일락 (LILAC)".to_string(),
             artist: "아이유 (IU)".to_string(),
             album: "IU 5th Album 'LILAC'".to_string(),
@@ -1423,6 +1558,32 @@ mod tests {
 
         let _ = std::fs::remove_file(cache);
         let _ = std::fs::remove_file(art_cache_file(&fake_audio, 192));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rgba_png_cover_caches_to_jpeg_thumbnail() {
+        let dir = std::env::temp_dir().join(format!("rustmusic_art_rgba_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_audio = dir.join("song.mp3");
+        let cover_path = dir.join("cover.png");
+        image::DynamicImage::new_rgba8(128, 128)
+            .save(&cover_path)
+            .unwrap();
+
+        let (w, h, _) = load_album_art_rgba(&fake_audio, 192).unwrap();
+        assert_eq!((w, h), (192, 192));
+
+        let cache = art_cache_file(&fake_audio, 192);
+        assert!(cache.to_string_lossy().ends_with(".jpg"));
+        assert!(std::fs::metadata(&cache).unwrap().len() > 0);
+
+        // Removing the sidecar must still hit the JPEG disk cache.
+        std::fs::remove_file(&cover_path).unwrap();
+        let (w2, h2, _) = load_album_art_rgba(&fake_audio, 192).unwrap();
+        assert_eq!((w2, h2), (192, 192));
+
+        let _ = std::fs::remove_file(cache);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
