@@ -1,7 +1,7 @@
 use crate::i18n::{tr, Lang};
 use crate::subtitles::{decode_text_bytes, find_sidecar_subtitle, SIDECAR_EXTENSIONS};
 use lofty::config::{ParseOptions, ParsingMode, WriteOptions};
-use lofty::file::{AudioFile, TaggedFileExt};
+use lofty::file::{AudioFile, TaggedFile, TaggedFileExt};
 use lofty::probe::Probe;
 use lofty::tag::{Accessor, ItemKey, ItemValue, Tag};
 use serde::{Deserialize, Serialize};
@@ -62,6 +62,146 @@ pub struct Track {
     /// Not cached to disk: pure duplication of the other fields, rebuilt after load.
     #[serde(skip)]
     pub search_blob: String,
+}
+
+/// Parse the leading decimal number from tag values like "05", "5/12", or "05/".
+fn parse_leading_u32(s: &str) -> Option<u32> {
+    let digits: String = s
+        .trim()
+        .trim_start_matches('\u{feff}')
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse().ok()
+}
+
+/// Old cache entries may lack a parsed track/disc number even though the raw
+/// tags are cached; derive it without re-reading the file.
+fn fill_missing_numbers_from_tags(t: &mut Track) {
+    for (k, v) in &t.all_tags {
+        if t.track_number.is_none() {
+            if k.starts_with("TrackNumber") {
+                t.track_number = parse_leading_u32(v);
+            } else if k.starts_with("TrackTotal") && v.contains('/') {
+                t.track_number = parse_leading_u32(v);
+            }
+        }
+        if t.disc_number.is_none() {
+            if k.starts_with("DiscNumber") {
+                t.disc_number = parse_leading_u32(v);
+            } else if k.starts_with("DiscTotal") && v.contains('/') {
+                t.disc_number = parse_leading_u32(v);
+            }
+        }
+        if t.track_number.is_some() && t.disc_number.is_some() {
+            break;
+        }
+    }
+}
+
+/// Read a file's tags/properties, falling back to header-only tag parsing when
+/// lofty rejects malformed trailing metadata (e.g. a stray duplicate APE footer).
+fn read_tagged_file_resilient(path: &Path, read_cover_art: bool) -> Option<TaggedFile> {
+    let opts = |cover| {
+        ParseOptions::new()
+            .read_cover_art(cover)
+            .parsing_mode(ParsingMode::Relaxed)
+    };
+    if let Ok(probe) = Probe::open(path) {
+        if let Ok(tagged) = probe.options(opts(read_cover_art)).read() {
+            return Some(tagged);
+        }
+    }
+
+    let head = read_header_tagged_file(path, opts(read_cover_art))?;
+    let mut props_file = Probe::open(path).ok().and_then(|probe| {
+        probe
+            .options(
+                ParseOptions::new()
+                    .read_tags(false)
+                    .read_cover_art(false)
+                    .parsing_mode(ParsingMode::Relaxed),
+            )
+            .read()
+            .ok()
+    });
+    if let Some(ref mut tagged) = props_file {
+        for tag in head.tags() {
+            tagged.insert_tag(tag.clone());
+        }
+        return props_file;
+    }
+    if let Some(tagged) = read_trimmed_tagged_file(path, opts(read_cover_art)) {
+        return Some(tagged);
+    }
+    Some(head)
+}
+
+fn read_trimmed_tagged_file(path: &Path, mut parse_opts: ParseOptions) -> Option<TaggedFile> {
+    use std::io::Cursor;
+
+    let mut bytes = std::fs::read(path).ok()?;
+    let len = bytes.len();
+    let mut trim = 0usize;
+    if len >= 128 && &bytes[len - 128..len - 125] == b"TAG" {
+        trim += 128;
+    }
+    let footer_end = len - trim;
+    if footer_end >= 32 && &bytes[footer_end - 32..footer_end - 24] == b"APETAGEX" {
+        trim += 32;
+    } else if trim == 0 && len >= 32 && &bytes[len - 32..len - 24] == b"APETAGEX" {
+        trim += 32;
+    }
+    if trim == 0 || trim >= len {
+        return None;
+    }
+    bytes.truncate(len - trim);
+    let probe = Probe::new(Cursor::new(bytes)).guess_file_type().ok()?;
+    probe
+        .options(parse_opts.read_properties(true).parsing_mode(ParsingMode::Relaxed))
+        .read()
+        .ok()
+}
+
+/// Parse only the leading ID3v2 tag (plus a small audio prefix) or, for other
+/// formats, a bounded header prefix, so malformed trailing tags are not read.
+fn read_header_tagged_file(path: &Path, mut parse_opts: ParseOptions) -> Option<TaggedFile> {
+    use std::io::{Cursor, Read, Seek, SeekFrom};
+
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut header = [0u8; 10];
+    let header_read = file.read(&mut header).ok()?;
+    let id3_len = if header_read == 10 && &header[..3] == b"ID3" {
+        let size = ((header[6] as usize & 0x7f) << 21)
+            | ((header[7] as usize & 0x7f) << 14)
+            | ((header[8] as usize & 0x7f) << 7)
+            | (header[9] as usize & 0x7f);
+        size.saturating_add(10)
+    } else {
+        0
+    };
+    let file_len = file.metadata().map(|m| m.len() as usize).unwrap_or(0);
+    let read_len = if id3_len > 0 {
+        id3_len.saturating_add(4096)
+    } else {
+        4 * 1024 * 1024
+    }
+    .min(file_len);
+    if read_len == 0 {
+        return None;
+    }
+    file.seek(SeekFrom::Start(0)).ok()?;
+    let mut bytes = vec![0u8; read_len];
+    file.read_exact(&mut bytes).ok()?;
+    let probe = Probe::new(Cursor::new(bytes)).guess_file_type().ok()?;
+    probe
+        .options(
+            parse_opts
+                .read_properties(false)
+                .parsing_mode(ParsingMode::Relaxed),
+        )
+        .read()
+        .ok()
 }
 
 impl Track {
@@ -176,11 +316,7 @@ impl Track {
         let mut all_tags: Vec<(String, String)> = Vec::new();
 
         // Skip cover art decoding & use Relaxed mode so slightly non-standard ID3/MP3 tags still parse
-        let parse_opts = ParseOptions::new()
-            .read_cover_art(false)
-            .parsing_mode(ParsingMode::Relaxed);
-        if let Ok(probe) = Probe::open(path) {
-            if let Ok(tagged_file) = probe.options(parse_opts).read() {
+        if let Some(tagged_file) = read_tagged_file_resilient(path, false) {
                 let props = tagged_file.properties();
                 duration_secs = props.duration().as_secs_f64();
                 bitrate_kbps = props.audio_bitrate().or_else(|| props.overall_bitrate());
@@ -235,6 +371,18 @@ impl Track {
                             ItemKey::Composer if composer.is_empty() => {
                                 composer = val_str.clone();
                             }
+                            ItemKey::TrackNumber if track_number.is_none() => {
+                                track_number = parse_leading_u32(&val_str);
+                            }
+                            ItemKey::TrackTotal if track_number.is_none() && val_str.contains('/') => {
+                                track_number = parse_leading_u32(&val_str);
+                            }
+                            ItemKey::DiscNumber if disc_number.is_none() => {
+                                disc_number = parse_leading_u32(&val_str);
+                            }
+                            ItemKey::DiscTotal if disc_number.is_none() && val_str.contains('/') => {
+                                disc_number = parse_leading_u32(&val_str);
+                            }
                             ItemKey::Lyrics => {
                                 if embedded_lyrics
                                     .as_ref()
@@ -278,7 +426,6 @@ impl Track {
                         }
                     }
                 }
-            }
         }
 
         // Check sidecar subtitle file and also index its text for full metadata/lyrics search
@@ -580,6 +727,7 @@ pub fn load_library_cache_streaming(tx: Sender<Vec<Track>>) {
                 if t.added_secs == 0 {
                     t.added_secs = t.modified_secs;
                 }
+                fill_missing_numbers_from_tags(&mut t);
                 // search_blob is not cached; rebuild it from the parsed fields.
                 t.rebuild_search_blob();
                 batch.push(t);
@@ -1058,11 +1206,7 @@ fn load_album_art_rgba_inner(
         }
 
         // 1. Try embedded cover art from audio file tags (CoverFront first, then all others)
-        let parse_opts = ParseOptions::new()
-            .read_cover_art(true)
-            .parsing_mode(ParsingMode::Relaxed);
-        if let Ok(probe) = Probe::open(path) {
-            if let Ok(tagged) = probe.options(parse_opts).read() {
+        if let Some(tagged) = read_tagged_file_resilient(path, true) {
                 let primary = tagged.primary_tag();
                 let mut front_pics = Vec::new();
                 let mut other_pics = Vec::new();
@@ -1099,7 +1243,6 @@ fn load_album_art_rgba_inner(
                         break;
                     }
                 }
-            }
         }
 
         // 2. Fallback: direct FLAC PICTURE metadata block parser for files lofty skipped/failed on
@@ -1600,5 +1743,120 @@ mod tests {
 
         other.album = "Other Album".to_string();
         assert_ne!(t.album_identity(), other.album_identity());
+    }
+
+    #[test]
+    fn id3v2_4_track_number_with_empty_total_parses() {
+        let dir = std::env::temp_dir().join(format!("rustmusic_trck_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("empty_total.mp3");
+
+        let mut frames = Vec::new();
+        // ID3v2.4 TRCK "05/" (encoding + text + trailing NUL), as seen in real files.
+        frames.extend_from_slice(b"TRCK");
+        frames.extend_from_slice(&5u32.to_be_bytes());
+        frames.extend_from_slice(&[0, 0]);
+        frames.extend_from_slice(&[0, b'0', b'5', b'/', 0]);
+
+        let mut tit2 = vec![3u8]; // UTF-8
+        tit2.extend_from_slice("Track Test".as_bytes());
+        frames.extend_from_slice(b"TIT2");
+        frames.extend_from_slice(&(tit2.len() as u32).to_be_bytes());
+        frames.extend_from_slice(&[0, 0]);
+        frames.extend_from_slice(&tit2);
+
+        let tag_size = frames.len() as u32;
+        let mut bytes = b"ID3\x04\x00\x00".to_vec();
+        bytes.extend_from_slice(&[
+            ((tag_size >> 21) & 0x7f) as u8,
+            ((tag_size >> 14) & 0x7f) as u8,
+            ((tag_size >> 7) & 0x7f) as u8,
+            (tag_size & 0x7f) as u8,
+        ]);
+        bytes.extend_from_slice(&frames);
+        let frame_len = 144 * 128_000 / 44_100;
+        for _ in 0..50 {
+            let mut frame = vec![0u8; frame_len];
+            frame[..4].copy_from_slice(&[0xff, 0xfb, 0x90, 0x00]);
+            bytes.extend_from_slice(&frame);
+        }
+        std::fs::write(&path, &bytes).unwrap();
+
+        let track = Track::from_path(&path);
+        assert_eq!(track.title, "Track Test");
+        assert_eq!(track.track_number, Some(5));
+
+        let mut cached = track.clone();
+        cached.track_number = None;
+        fill_missing_numbers_from_tags(&mut cached);
+        assert_eq!(cached.track_number, Some(5));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn malformed_trailing_ape_tag_falls_back_to_id3v2() {
+        let dir = std::env::temp_dir().join(format!("rustmusic_bad_ape_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bad_ape.mp3");
+
+        let mut frames = Vec::new();
+        for (id, text) in [("TIT2", "Fallback Title"), ("TPE1", "Fallback Artist"), ("TALB", "Fallback Album")] {
+            frames.extend_from_slice(id.as_bytes());
+            frames.extend_from_slice(&(text.len() as u32 + 1).to_be_bytes());
+            frames.extend_from_slice(&[0, 0]);
+            frames.push(3); // UTF-8
+            frames.extend_from_slice(text.as_bytes());
+        }
+        let tag_size = frames.len() as u32;
+        let synchsafe = [
+            ((tag_size >> 21) & 0x7f) as u8,
+            ((tag_size >> 14) & 0x7f) as u8,
+            ((tag_size >> 7) & 0x7f) as u8,
+            (tag_size & 0x7f) as u8,
+        ];
+        let mut bytes = b"ID3\x03\x00\x00".to_vec();
+        bytes.extend_from_slice(&synchsafe);
+        bytes.extend_from_slice(&frames);
+
+        // 100 valid 128kbps/44.1kHz MPEG-1 Layer III frames.
+        let frame_len = 144 * 128_000 / 44_100;
+        for _ in 0..100 {
+            let mut frame = vec![0u8; frame_len];
+            frame[..4].copy_from_slice(&[0xff, 0xfb, 0x90, 0x00]);
+            bytes.extend_from_slice(&frame);
+        }
+        // Junk body for the stray APE footer (declared size 136773) with an
+        // impossible item value size, followed by ID3v1.
+        let mut filler = vec![0u8; 136_773];
+        filler[..4].copy_from_slice(&[0xff, 0xff, 0xff, 0x7f]);
+        bytes.extend_from_slice(&filler);
+        let mut ape_footer = b"APETAGEX".to_vec();
+        ape_footer.extend_from_slice(&2000u32.to_le_bytes());
+        ape_footer.extend_from_slice(&136_773u32.to_le_bytes());
+        ape_footer.extend_from_slice(&12u32.to_le_bytes());
+        ape_footer.extend_from_slice(&0x8000_0000u32.to_le_bytes());
+        ape_footer.extend_from_slice(&[0u8; 8]);
+        bytes.extend_from_slice(&ape_footer);
+        bytes.extend_from_slice(b"TAG");
+        bytes.extend_from_slice(&[0u8; 125]);
+        std::fs::write(&path, &bytes).unwrap();
+        let direct = Probe::open(&path)
+            .unwrap()
+            .options(
+                ParseOptions::new()
+                    .read_cover_art(false)
+                    .parsing_mode(ParsingMode::Relaxed),
+            )
+            .read();
+        assert!(direct.is_err(), "fixture must fail direct lofty read");
+
+        let track = Track::from_path(&path);
+        assert_eq!(track.title, "Fallback Title");
+        assert_eq!(track.artist, "Fallback Artist");
+        assert_eq!(track.album, "Fallback Album");
+        assert!(track.duration_secs > 1.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

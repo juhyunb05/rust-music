@@ -31,6 +31,12 @@ ureq = { version = "2", features = ["json"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "bmp", "gif"] }
 lucide-static-svg = { version = "1.93", default-features = false, features = ["svg"] }
 raw-window-handle = "0.6"
+blowfish = "0.10"
+byteorder = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+md-5 = "0.10"
+rusqlite = { version = "0.44", features = ["bundled"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 eframe = { version = "0.31", features = ["glow", "wgpu"] }

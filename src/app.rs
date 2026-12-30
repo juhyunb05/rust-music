@@ -495,6 +495,10 @@ pub struct MusicPlayerApp {
     listen_session: ListenSession,
     listen_last_tick: Instant,
     listen_last_save: Instant,
+    // Musicolet-compatible backups (<music folder>/RMData)
+    musicolet_backup_dirty: bool,
+    musicolet_backup_changed_at: Instant,
+    musicolet_backup_rx: Option<Receiver<Vec<String>>>,
     home_data: Option<HomeData>,
     home_dirty: bool,
     home_analysis_dirty: bool,
@@ -707,6 +711,9 @@ impl MusicPlayerApp {
             listen_session: ListenSession::default(),
             listen_last_tick: now,
             listen_last_save: now,
+            musicolet_backup_dirty: false,
+            musicolet_backup_changed_at: now,
+            musicolet_backup_rx: None,
             home_data: None,
             home_dirty: true,
             home_analysis_dirty: false,
@@ -800,6 +807,7 @@ impl MusicPlayerApp {
         if self.active_view == ActiveView::Likes {
             self.rebuild_filter();
         }
+        self.schedule_musicolet_backup();
     }
 
     fn add_track_to_playlist(&mut self, pl_idx: usize, track_path: &Path, force: bool) {
@@ -815,7 +823,10 @@ impl MusicPlayerApp {
         pl.tracks.push(track_path.to_path_buf());
         self.home_dirty = true;
         match save_playlist(pl, lang) {
-            Ok(()) => self.show_toast(tr(lang, "pl_added").replace("{name}", &name)),
+            Ok(()) => {
+                self.show_toast(tr(lang, "pl_added").replace("{name}", &name));
+                self.schedule_musicolet_backup();
+            }
             Err(e) => self.show_toast(e),
         }
     }
@@ -831,6 +842,7 @@ impl MusicPlayerApp {
         match save_playlist(pl, lang) {
             Ok(()) => {
                 self.show_toast(tr(lang, "pl_removed").replace("{name}", &name));
+                self.schedule_musicolet_backup();
                 if self.active_view == ActiveView::Playlist(pl_idx) {
                     self.rebuild_filter();
                 }
@@ -867,6 +879,7 @@ impl MusicPlayerApp {
                         self.rebuild_filter();
                     }
                     self.show_toast(self.tr("pl_imported").replace("{name}", &pl.name));
+                    self.schedule_musicolet_backup();
                 }
                 Err(e) => self.show_toast(e),
             }
@@ -996,6 +1009,7 @@ impl MusicPlayerApp {
             save_library_cache_async(self.tracks.clone());
             self.home_dirty = true;
             self.schedule_analysis();
+            self.schedule_musicolet_backup();
             self.try_resume_last_track();
         }
     }
@@ -1036,6 +1050,65 @@ impl MusicPlayerApp {
         }
     }
 
+    fn schedule_musicolet_backup(&mut self) {
+        if self.config.directories.is_empty() {
+            return;
+        }
+        self.musicolet_backup_dirty = true;
+        self.musicolet_backup_changed_at = Instant::now();
+    }
+
+    fn poll_musicolet_backup(&mut self, ctx: &egui::Context) {
+        let received = self.musicolet_backup_rx.as_ref().map(|rx| rx.try_recv());
+        match received {
+            Some(Ok(errors)) => {
+                self.musicolet_backup_rx = None;
+                for err in errors {
+                    crate::slog(&format!("musicolet backup failed: {err}"));
+                }
+            }
+            Some(Err(mpsc::TryRecvError::Empty)) => {
+                ctx.request_repaint_after(Duration::from_millis(200));
+                return;
+            }
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                self.musicolet_backup_rx = None;
+            }
+            None => {}
+        }
+        if !self.musicolet_backup_dirty {
+            return;
+        }
+        if self.config.directories.is_empty() {
+            self.musicolet_backup_dirty = false;
+            return;
+        }
+        if self.musicolet_backup_rx.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(200));
+            return;
+        }
+        const DEBOUNCE: Duration = Duration::from_secs(2);
+        let elapsed = self.musicolet_backup_changed_at.elapsed();
+        if elapsed < DEBOUNCE {
+            ctx.request_repaint_after(DEBOUNCE - elapsed);
+            return;
+        }
+        let snapshot = crate::musicolet_backup::BackupSnapshot::capture(
+            &self.config,
+            &self.tracks,
+            &self.playlists,
+            &self.history,
+        );
+        self.musicolet_backup_dirty = false;
+        let (tx, rx) = mpsc::channel();
+        self.musicolet_backup_rx = Some(rx);
+        std::thread::spawn(move || {
+            let errors = crate::musicolet_backup::write_all(&snapshot);
+            let _ = tx.send(errors);
+        });
+        ctx.request_repaint_after(Duration::from_millis(200));
+    }
+
     fn poll_startup_library_load(&mut self) {
         let mut batch_added = false;
         let mut logged_batch = false;
@@ -1058,6 +1131,7 @@ impl MusicPlayerApp {
                     ));
                     self.library_load_rx = None;
                     self.playlists = playlists;
+                    self.schedule_musicolet_backup();
                     if self.pending_startup_scan {
                         self.pending_startup_scan = false;
                         self.start_rescan();
@@ -1224,6 +1298,7 @@ impl MusicPlayerApp {
                             stat.plays += 1;
                         }
                         self.home_dirty = true;
+                        self.schedule_musicolet_backup();
                     }
                 }
             }
@@ -1532,7 +1607,13 @@ impl MusicPlayerApp {
                     })
                     .map(|(i, _)| i)
                     .collect();
-                indices.sort_by_key(|&i| self.tracks[i].track_number.unwrap_or(u32::MAX));
+                indices.sort_by_key(|&i| {
+                    let t = &self.tracks[i];
+                    (
+                        t.disc_number.unwrap_or(1),
+                        t.track_number.unwrap_or(u32::MAX),
+                    )
+                });
                 indices
             }
             ActiveView::ArtistDetail(artist_name) => {
@@ -1555,7 +1636,13 @@ impl MusicPlayerApp {
                     .map(|(i, _)| i)
                     .collect();
                 if self.artist_open_album.is_some() {
-                    indices.sort_by_key(|&i| self.tracks[i].track_number.unwrap_or(u32::MAX));
+                    indices.sort_by_key(|&i| {
+                    let t = &self.tracks[i];
+                    (
+                        t.disc_number.unwrap_or(1),
+                        t.track_number.unwrap_or(u32::MAX),
+                    )
+                });
                 }
                 indices
             }
@@ -4072,6 +4159,7 @@ impl MusicPlayerApp {
                                     self.active_view = ActiveView::AllSongs;
                                     self.rebuild_filter();
                                     self.show_toast(self.tr("toast_pl_deleted").replace("{name}", &pl.name));
+                                    self.schedule_musicolet_backup();
                                 }
                                 Err(e) => self.show_toast(e),
                             }
@@ -6484,6 +6572,7 @@ impl MusicPlayerApp {
                 save_library_cache_async(self.tracks.clone());
                 self.home_dirty = true;
                 self.schedule_analysis();
+                self.schedule_musicolet_backup();
 
                 if editing_playing && prev_state != PlaybackState::Stopped {
                     if self.audio.play_file(&final_path).is_ok() {
@@ -10242,6 +10331,7 @@ impl MusicPlayerApp {
                     self.show_toast(self.tr("toast_pl_created").replace("{name}", &name));
                 }
                 self.show_new_playlist_modal = false;
+                self.schedule_musicolet_backup();
             }
             Err(e) => self.show_toast(e),
         }
@@ -10450,6 +10540,7 @@ impl eframe::App for MusicPlayerApp {
         self.poll_startup_library_load();
         self.audio.poll_init();
         self.poll_scan();
+        self.poll_musicolet_backup(ctx);
         self.poll_cloud_download();
         self.poll_cloud_oauth();
         self.poll_meta_hydrate();

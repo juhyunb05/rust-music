@@ -6,6 +6,7 @@ pub mod cloud_sync;
 pub mod config;
 pub mod i18n;
 pub mod metadata;
+pub mod musicolet_backup;
 pub mod platform;
 pub mod playlists;
 pub mod recommend;
